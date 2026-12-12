@@ -1,0 +1,15 @@
+rules_version = '2';
+
+// Nur diese zwei E-Mail-Adressen dürfen Daten lesen und schreiben.
+// Bitte beide Adressen eintragen (genau so, wie ihr euch in der App anmeldet, kleingeschrieben).
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function istHaushalt() {
+      return request.auth != null
+        && request.auth.token.email in ['ADRESSE-TIM@example.com', 'ADRESSE-PARTNERIN@example.com'];
+    }
+    match /{document=**} {
+      allow read, write: if istHaushalt();
+    }
+  }
+}

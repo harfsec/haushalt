@@ -11,9 +11,17 @@ Version 1 kann: Räume mit Balken, „Heute dran“ (max. 3), Abhaken mit einem 
 5. **Web-App registrieren:** Zahnrad oben links > „Projekteinstellungen“ > „Allgemein“ > unten bei „Meine Apps“ das Web-Symbol `</>`. Name z. B. „haushalt-web“. Danach siehst du einen Block `const firebaseConfig = { … }`.
 6. **Diesen Block an Claude schicken.** Die Werte sind nicht geheim, eure Daten schützen die Regeln aus Schritt 4.
 
-## Teil B: App online stellen
+## Teil B: App online stellen (ca. 5 min)
 
-Kommt nach Teil A. Claude trägt die Konfiguration ein und bringt die App ins Netz.
+Der Code liegt im GitHub-Repo `harfsec/haushalt`. GitHub Pages macht daraus eine Webseite.
+
+1. Auf github.com das Repo `haushalt` öffnen > „Settings“ > links „Pages“.
+2. Bei „Source“ **Deploy from a branch** wählen, Branch **main**, Ordner **/ (root)**, „Save“.
+3. Steht dort, dass Pages für private Repos ein Upgrade braucht: unter „Settings“ > „General“ ganz unten („Danger Zone“) > „Change visibility“ auf **Public** stellen und Schritt 2 wiederholen. Eure Haushaltsdaten liegen nicht im Repo, sondern in Firebase und sind durch die Regeln geschützt.
+4. Nach 1–2 Minuten ist die App unter **https://harfsec.github.io/haushalt/** erreichbar.
+5. In Firebase unter „Authentication“ > „Settings“ > „Autorisierte Domains“ die Domain **harfsec.github.io** hinzufügen.
+
+Jede Änderung, die Claude ins Repo lädt, ist danach automatisch nach 1–2 Minuten online.
 
 ## Teil C: Auf beide iPhones
 

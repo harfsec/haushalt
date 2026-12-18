@@ -8,8 +8,18 @@ service cloud.firestore {
       return request.auth != null
         && request.auth.token.email in ['ADRESSE-TIM@example.com', 'ADRESSE-PARTNERIN@example.com'];
     }
-    match /{document=**} {
-      allow read, write: if istHaushalt();
+
+    // Gemeinsame Daten: beide dürfen alles lesen und schreiben
+    match /members/{id}     { allow read, write: if istHaushalt(); }
+    match /settings/{id}    { allow read, write: if istHaushalt(); }
+    match /tasks/{id}       { allow read, write: if istHaushalt(); }
+    match /completions/{id} { allow read, write: if istHaushalt(); }
+    match /energyLog/{id}   { allow read, write: if istHaushalt(); }
+
+    // Private Daten (eigene Todos, Dumpliste, eigener Verlauf):
+    // nur die Person selbst darf lesen und schreiben, sonst niemand.
+    match /users/{uid}/{rest=**} {
+      allow read, write: if istHaushalt() && request.auth.uid == uid;
     }
   }
 }

@@ -1,6 +1,17 @@
-# Haushalts-App – Einrichtung (Version 1)
+# Haushalts-App – Einrichtung (Version 2)
 
-Version 1 kann: Räume mit Balken, „Heute dran“ (max. 3), Abhaken mit einem Tap (mit Rückgängig), „wer zuletzt, wann“, Wochenbilanz in Punkten, Verlauf, eigene Aufgaben anlegen und alle Aufgaben bearbeiten (Dauer, Intervall, Raum), Roboter-Schalter.
+Version 2 kann: **Heute** (alles Fällige plus eigene Todos, Energie-Akku mit Morgenfrage und Wochenansicht), **Haushalt** (Räume und Routinen mit gewichteten Balken, Anspruch pro Raum, flexibler Putzslot mit Timer), **Meins** (private Todos mit Dumpliste, Rubriken, Terminen, Wiederholung und Notizen), **Verlauf** (nach Tagen, Filter pro Person), **Einstellungen** (Erscheinungsbild hell, dunkel oder automatisch, Roboter, Putzslot). Punkte 🍃 für die Fairness, Energie 🔋 für einen selbst.
+
+## Update von Version 1 auf Version 2 (einmalig, ca. 3 min)
+
+Damit die privaten Todos wirklich nur für die eigene Person lesbar sind, müssen die Firestore-Regeln einmal erneuert werden:
+
+1. https://console.firebase.google.com > euer Projekt > „Firestore Database“ > Reiter „Regeln“.
+2. Den ganzen Inhalt der neuen Datei `firestore.rules` einfügen.
+3. In der Zeile mit `ADRESSE-TIM@example.com` wieder eure **zwei E-Mail-Adressen** eintragen (wie vorher, kleingeschrieben).
+4. „Veröffentlichen“.
+
+Beim ersten Öffnen von Version 2 ergänzt die App automatisch Büro, Extrazimmer und Garage. Bestehende Aufgaben und der Verlauf bleiben erhalten.
 
 ## Teil A: Firebase einrichten (ca. 15 min, am besten am Computer)
 

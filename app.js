@@ -82,6 +82,7 @@ const state = {
   historyFilter: "alle",  // alle | <uid>
   openAreas: new Set(),   // aufgeklappte Räume und Routinen
   showWeek: false,        // Wochenansicht der Energie aufgeklappt?
+  slotEditing: false,     // Putzslot: Auswahl „Selbst wählen“ gerade in Bearbeitung?
   sheet: null,            // offenes Fenster: { type: "task" | "todo" | "slot", data }
   lastAction: null,       // für „Rückgängig“
   authError: "",
@@ -277,25 +278,54 @@ function slotThisWeek() {
   return { at, minutes: slot.minutes, moved: !!override, weekKey };
 }
 
-// Läuft der Putzslot gerade? Dann Startzeit und Restminuten.
-function slotRunning() {
-  const run = state.settings.slotRun;
-  if (!run) return null;
-  const left = run.startedAt + run.minutes * 60000 - Date.now();
-  return left > 0 ? { ...run, leftMin: Math.ceil(left / 60000) } : null;
+// Stand des Putzslots in dieser Woche.
+// status: "open" (noch nicht angefangen), "running" (läuft), "paused" (pausiert), "done" (erledigt)
+// usedMin: schon verbrauchte Minuten, leftMin: was noch übrig ist.
+function slotState() {
+  const plan = slotThisWeek();
+  const saved = state.settings.slotWeek;
+  const cur = saved && saved.weekKey === plan.weekKey
+    ? saved
+    : { weekKey: plan.weekKey, usedMin: 0, status: "open", selected: [], firstStartedAt: null };
+  const running = cur.status === "running";
+  const used = (cur.usedMin || 0) + (running ? (Date.now() - cur.startedAt) / 60000 : 0);
+  const leftMin = Math.max(0, Math.ceil(plan.minutes - used));
+  // Ist die Zeit abgelaufen, gilt der Slot als erledigt
+  const status = running && leftMin === 0 ? "done" : cur.status;
+  return { ...plan, ...cur, selected: cur.selected || [], status, leftMin, usedNow: used };
 }
 
-// Aufgaben-Vorschläge für den Putzslot: die fälligsten zuerst, bis die Zeit voll ist
+// Wie viele Tage hat die Woche noch (heute mitgezählt, bis Sonntag)?
+function daysLeftInWeek() {
+  return 7 - ((new Date().getDay() + 6) % 7);
+}
+function daysLeftText() {
+  const n = daysLeftInWeek();
+  return n === 1 ? "nur noch heute" : `noch ${n} Tage diese Woche`;
+}
+
+// Alle Aufgaben, die gerade sichtbar sind, die dringendsten zuerst
+function byUrgency() {
+  return [...visibleTasks()].sort((a, b) => freshness(a) - freshness(b));
+}
+
+// Modus 1 (automatisch): die fälligsten Aufgaben, bis die Zeit voll ist
 function slotSuggestions(minutesLeft) {
-  const due = visibleTasks()
-    .filter((t) => status(freshness(t)) !== "fresh")
-    .sort((a, b) => freshness(a) - freshness(b));
   const picked = [];
   let used = 0;
-  for (const t of due) {
+  for (const t of byUrgency()) {
+    if (status(freshness(t)) === "fresh") break;
     if (used + t.minutes <= minutesLeft) { picked.push(t); used += t.minutes; }
   }
   return picked;
+}
+
+// Modus 2 (selbst wählen): ausgewählte Aufgaben, die in diesem Slot noch nicht erledigt sind
+function slotSelectedOpen(slot) {
+  const since = slot.firstStartedAt || Infinity;
+  return slot.selected
+    .map((id) => state.tasks.find((t) => t.id === id))
+    .filter((t) => t && !(t.lastDoneAt >= since));
 }
 
 // ---------------------------------------------------------------------
@@ -502,16 +532,17 @@ async function saveTask(form) {
 
   // Neuer Bereich, der als Routine angelegt werden soll
   if (f.get("newRoom") && f.get("asRoutine") && !isRoutine(room)) {
-    await setDoc(doc(db, "settings", "main"), { routines: [...routines(), room] }, { merge: true });
+    setDoc(doc(db, "settings", "main"), { routines: [...routines(), room] }, { merge: true });
   }
 
+  // Fenster sofort schließen, dann speichern (sonst blitzt kurz der alte Stand auf)
   const id = state.sheet.data.id;
+  closeSheet();
   if (id) {
     await updateDoc(doc(db, "tasks", id), data);
   } else {
     await addDoc(collection(db, "tasks"), { ...data, robotTask: false, lastDoneAt: Date.now(), lastDoneBy: null });
   }
-  closeSheet();
 }
 
 async function deleteTask() {
@@ -555,9 +586,9 @@ async function saveTodo(form) {
   if (!data.title) return alert("Bitte einen Titel angeben.");
   if (data.repeatDays && !data.dueDate) data.dueDate = todayKey(); // Wiederholung braucht einen Start
   const id = state.sheet.data.id;
+  closeSheet(); // sofort schließen, dann speichern
   if (id) await updateDoc(doc(db, "users", state.user.uid, "todos", id), data);
   else await addDoc(collection(db, "users", state.user.uid, "todos"), { ...data, done: false, createdAt: Date.now() });
-  closeSheet();
 }
 
 async function deleteTodo() {
@@ -587,16 +618,50 @@ async function saveSlot(form) {
   else delete overrides[weekKey];
   // Alte Verschiebungen aufräumen (älter als diese Woche)
   for (const k of Object.keys(overrides)) if (k < weekKey) delete overrides[k];
-  await updateDoc(doc(db, "settings", "main"), { slot, slotOverrides: overrides });
   closeSheet();
+  await updateDoc(doc(db, "settings", "main"), { slot, slotOverrides: overrides });
 }
 
-async function startSlot() {
-  const { minutes } = slotThisWeek();
-  await updateDoc(doc(db, "settings", "main"), { slotRun: { startedAt: Date.now(), minutes, by: state.user.uid } });
+// Putzslot-Stand dieser Woche speichern (gilt für beide)
+async function saveSlotWeek(changes) {
+  const cur = slotState();
+  const next = {
+    weekKey: cur.weekKey, usedMin: cur.usedMin || 0, status: cur.status,
+    selected: cur.selected, firstStartedAt: cur.firstStartedAt || null, startedAt: cur.startedAt || null,
+    ...changes,
+  };
+  await updateDoc(doc(db, "settings", "main"), { slotWeek: next });
 }
-async function stopSlot() {
-  await updateDoc(doc(db, "settings", "main"), { slotRun: null });
+
+// Starten oder nach einer Pause weitermachen. Nach „erledigt“ startet ein weiterer Slot mit voller Zeit.
+async function startSlot() {
+  const cur = slotState();
+  const now = Date.now();
+  if (cur.status === "done") {
+    return saveSlotWeek({ status: "running", startedAt: now, usedMin: 0, firstStartedAt: now, selected: [] });
+  }
+  await saveSlotWeek({ status: "running", startedAt: now, firstStartedAt: cur.firstStartedAt || now });
+}
+
+// Pausieren: die verbrauchte Zeit wird gemerkt, die Restzeit bleibt für diese Woche
+async function pauseSlot() {
+  const cur = slotState();
+  await saveSlotWeek({ status: "paused", usedMin: cur.usedNow, startedAt: null });
+}
+
+// Beenden: Slot ist für diese Woche erledigt
+async function endSlot() {
+  const cur = slotState();
+  await saveSlotWeek({ status: "done", usedMin: cur.usedNow, startedAt: null });
+  state.slotEditing = false;
+}
+
+async function toggleSlotPick(taskId) {
+  const cur = slotState();
+  const selected = cur.selected.includes(taskId)
+    ? cur.selected.filter((id) => id !== taskId)
+    : [...cur.selected, taskId];
+  await saveSlotWeek({ selected });
 }
 
 async function setStrictness(area, level) {
@@ -606,6 +671,7 @@ async function setStrictness(area, level) {
 function closeSheet() {
   state.sheet = null;
   render();
+  window.scrollTo(0, state.scrollBeforeSheet || 0);
 }
 
 let toastTimer;
@@ -645,6 +711,8 @@ function render() {
   const views = { heute: todayView, haushalt: haushaltView, meins: meinsView, verlauf: historyView, einstellungen: settingsView };
   const sheets = { task: taskSheet, todo: todoSheet, slot: slotSheet };
   app.innerHTML = headerView() + views[state.tab]() + navView() + (state.sheet ? sheets[state.sheet.type]() : "");
+  // Solange ein Fenster offen ist, scrollt nur das Fenster, nicht die Liste dahinter
+  document.body.classList.toggle("sheet-open", !!state.sheet);
 }
 
 function loginView() {
@@ -675,32 +743,29 @@ function avatar(uid) {
   return `<div class="avatar ${i === 1 ? "b" : ""}" title="${esc(memberName(uid))}">${esc(memberName(uid)[0])}</div>`;
 }
 
-// Datum und Wochenbilanz in Punkten 🍃, z. B. „T 6 : 8 L“
+// Datum und Punkte von heute 🍃 pro Person (ich zuerst), z. B. „🍃 6 (T)  🍃 4 (L)“
 function headerView() {
-  const weekStart = startOfWeek();
-  const uids = Object.keys(state.members).sort((a, b) => memberName(a).localeCompare(memberName(b)));
-  const sums = uids.map((uid) => state.completions
-    .filter((c) => c.by === uid && c.at >= weekStart)
-    .reduce((s, c) => s + c.points, 0));
+  const today = startOfDay(Date.now());
+  const me = state.user.uid;
+  const uids = [me, ...Object.keys(state.members).filter((u) => u !== me)];
   const date = new Date().toLocaleDateString("de-DE", { weekday: "long", day: "numeric", month: "long" });
-
-  const balance = uids.length === 2
-    ? `${avatar(uids[0])} ${sums[0]} : ${sums[1]} ${avatar(uids[1])}`
-    : uids.map((u, i) => `${avatar(u)} ${sums[i]}`).join(" ");
-
-  return `<div class="header"><div class="muted">${esc(date)}</div>
-          <div class="balance points" title="Punkte diese Woche">🍃 ${balance}</div></div>`;
+  const pills = uids.map((uid) => {
+    const sum = state.completions.filter((c) => c.by === uid && c.at >= today).reduce((s, c) => s + c.points, 0);
+    return `<div class="pill" title="Punkte heute: ${esc(memberName(uid))}"><span class="leaf">🍃</span><b>${sum}</b>${avatar(uid)}</div>`;
+  }).join("");
+  return `<div class="header"><div class="muted">${esc(date)}</div><div class="balance points">${pills}</div></div>`;
 }
 
 // Eine Haushaltsaufgabe mit Haken
-function taskRow(t) {
+// showArea: Raum oder Routine dazuschreiben (überall, wo Aufgaben gemischt stehen)
+function taskRow(t, { showArea = false } = {}) {
   const st = status(freshness(t));
   const last = t.lastDoneBy ? `${esc(memberName(t.lastDoneBy))}, ${agoText(t.lastDoneAt)}` : "noch nicht abgehakt";
   return `
     <div class="task">
       <button class="check" data-action="done" data-id="${t.id}" aria-label="Erledigt">✓</button>
       <div class="info" data-action="edit-task" data-id="${t.id}">
-        <div class="name">${esc(t.name)}</div>
+        <div class="name">${esc(t.name)}${showArea ? ` <span class="area">· ${esc(t.room)}</span>` : ""}</div>
         <div class="meta"><span class="dot ${st}"></span>${t.minutes} min · <span class="energy-text">🔋 ${energyOf(t)}</span> · ${STATUS_TEXT[st]} · ${last}</div>
       </div>
     </div>`;
@@ -777,37 +842,108 @@ function weekChart(uid) {
   return `<div class="week">${cols}</div><div class="muted">Diese Woche: ${total} Energie verbraucht</div>`;
 }
 
-// Putzslot-Karte (auf „Heute“ nur am Slot-Tag oder während er läuft)
+// Putzslot-Karte. Auf „Heute“ kompakt (compact), im Haushalt-Tab vollständig.
 function slotCard({ compact = false } = {}) {
-  const run = slotRunning();
-  const slot = slotThisWeek();
-  if (run) {
-    const tasks = slotSuggestions(run.leftMin);
+  const slot = slotState();
+  const isToday = dayKey(slot.at) === todayKey();
+  const when = `${isToday ? "heute" : dateText(slot.at, { weekday: "short", day: "numeric", month: "numeric" })}, ${timeText(slot.at)}`;
+  const isSunday = daysLeftInWeek() === 1;
+
+  // Erledigt: nur ein kurzer Hinweis, ein weiterer Slot ist möglich
+  if (slot.status === "done") {
     return `
-      <div class="card slot running">
-        <div class="room-head"><span class="name">⏱ Putzslot läuft</span><span class="slot-left">noch ${durationText(run.leftMin)}</span></div>
-        <div class="bar"><div class="fresh" style="width:${Math.round((run.leftMin / run.minutes) * 100)}%"></div></div>
-        ${tasks.length
-          ? `<div class="muted">Passt in die restliche Zeit:</div><div class="room-tasks">${tasks.map(taskRow).join("")}</div>`
-          : `<div class="muted">Nichts Fälliges mehr, das in die Zeit passt. Stark!</div>`}
-        <button class="btn secondary" data-action="slot-stop">Putzslot beenden</button>
+      <div class="card slot done">
+        <div class="room-head"><span class="name">✓ Putzslot diese Woche erledigt</span>
+          <button class="link" data-action="slot-start">Weiteren starten</button></div>
       </div>`;
   }
-  const isToday = dayKey(slot.at) === todayKey();
-  if (compact && !isToday) return "";
-  const past = Date.now() > slot.at + slot.minutes * 60000;
-  const when = `${isToday ? "Heute" : dateText(slot.at, { weekday: "long", day: "numeric", month: "numeric" })}, ${timeText(slot.at)}`;
+
+  const left = `noch ${durationText(slot.leftMin)} übrig · ${daysLeftText()}`;
+
+  if (slot.status === "running") {
+    return `
+      <div class="card slot running">
+        <div class="room-head"><span class="name">⏱ Putzslot läuft</span><span class="slot-left">noch ${durationText(slot.leftMin)}</span></div>
+        <div class="bar"><div class="fresh" style="width:${Math.round((slot.leftMin / slot.minutes) * 100)}%"></div></div>
+        ${slotTaskList(slot)}
+        <div class="row">
+          <button class="btn secondary" data-action="slot-pause">Pausieren</button>
+          <button class="btn secondary" data-action="slot-end">Beenden</button>
+        </div>
+      </div>`;
+  }
+
+  // Offen oder pausiert
+  const paused = slot.status === "paused";
+  const past = !paused && Date.now() > slot.at;
+  const title = paused ? "⏸ Putzslot pausiert" : `🧹 Putzslot ${past ? "noch offen" : esc(when)}`;
+  const warn = isSunday && slot.leftMin > 0 ? `<p class="hint">Heute ist der letzte Tag der Woche.</p>` : "";
+  if (compact) {
+    return `
+      <div class="card slot">
+        <div class="room-head"><span class="name">${title}</span>
+          <button class="link" data-action="slot-start">${paused ? "Weitermachen" : "Starten"}</button></div>
+        <div class="muted">${left}</div>
+        ${warn}
+      </div>`;
+  }
   return `
     <div class="card slot">
       <div class="room-head">
-        <span class="name">🧹 Putzslot ${past ? "war" : ""} ${esc(when)}</span>
-        <span class="muted">${durationText(slot.minutes)}${slot.moved ? " · verschoben" : ""}</span>
+        <span class="name">${title}</span>
+        <span class="muted">${paused ? "" : `${durationText(slot.minutes)}${slot.moved ? " · verschoben" : ""}`}</span>
       </div>
+      <div class="muted">${left}${!paused && past ? ` · geplant war ${esc(when)}` : ""}</div>
+      ${warn}
+      ${paused ? slotTaskList(slot) : ""}
       <div class="row">
-        <button class="btn secondary" data-action="slot-edit">Verschieben</button>
-        <button class="btn" data-action="slot-start">Jetzt starten</button>
+        <button class="btn secondary" data-action="${paused ? "slot-end" : "slot-edit"}">${paused ? "Beenden" : "Verschieben"}</button>
+        <button class="btn" data-action="slot-start">${paused ? "Weitermachen" : "Jetzt starten"}</button>
       </div>
     </div>`;
+}
+
+// Aufgabenliste im Putzslot: Modus „Automatisch“ oder „Selbst wählen“
+function slotTaskList(slot) {
+  const manual = state.settings.slotMode === "manual";
+  const modes = `
+    <div class="segmented small">
+      <button class="${!manual ? "active" : ""}" data-action="slot-mode" data-mode="auto">Automatisch</button>
+      <button class="${manual ? "active" : ""}" data-action="slot-mode" data-mode="manual">Selbst wählen</button>
+    </div>`;
+
+  if (!manual) {
+    const tasks = slotSuggestions(slot.leftMin);
+    return modes + (tasks.length
+      ? `<div class="muted">Die dringendsten Aufgaben, die in die restliche Zeit passen:</div>
+         <div class="room-tasks">${tasks.map((t) => taskRow(t, { showArea: true })).join("")}</div>`
+      : `<div class="muted">Nichts Fälliges mehr, das in die Zeit passt. Stark!</div>`);
+  }
+
+  // Selbst wählen: Auswahl nur im Bearbeiten-Modus änderbar (damit Scrollen nichts verstellt)
+  if (state.slotEditing) {
+    const picked = new Set(slot.selected);
+    const sum = byUrgency().filter((t) => picked.has(t.id)).reduce((s, t) => s + t.minutes, 0);
+    const rows = byUrgency().map((t) => {
+      const st = status(freshness(t));
+      return `
+        <div class="pick ${picked.has(t.id) ? "selected" : ""}" data-action="slot-pick" data-id="${t.id}">
+          <span class="box">${picked.has(t.id) ? "✓" : ""}</span>
+          <div class="info"><div class="name">${esc(t.name)} <span class="area">· ${esc(t.room)}</span></div>
+          <div class="meta"><span class="dot ${st}"></span>${t.minutes} min · ${STATUS_TEXT[st]}</div></div>
+        </div>`;
+    }).join("");
+    return modes + `
+      <div class="row-between sticky-sum"><span class="${sum > slot.leftMin ? "overdue" : "muted"}">Ausgewählt: ${durationText(sum)} von ${durationText(slot.leftMin)}</span>
+        <button class="btn small" data-action="slot-edit-picks">Fertig</button></div>
+      <div class="muted">Oben stehen die dringendsten. Tippe an, was du machen willst.</div>
+      <div class="room-tasks">${rows}</div>`;
+  }
+  const open = slotSelectedOpen(slot);
+  return modes + `
+    <div class="row-between"><span class="muted">${open.length ? `${open.length} ausgewählt` : "Noch nichts ausgewählt"}</span>
+      <button class="link" data-action="slot-edit-picks">Auswahl bearbeiten</button></div>
+    ${open.length ? `<div class="room-tasks">${open.map((t) => taskRow(t, { showArea: true })).join("")}</div>` : ""}`;
 }
 
 // „Heute“: alles Fällige aus dem Haushalt und meine Todos für heute, ohne Obergrenze
@@ -837,7 +973,7 @@ function todayView() {
     ${hint}
     <h2>Haushalt</h2>
     ${due.length
-      ? `<div class="card">${due.map(taskRow).join("")}</div>`
+      ? `<div class="card">${due.map((t) => taskRow(t, { showArea: true })).join("")}</div>`
       : `<div class="card empty">Alles im grünen Bereich.</div>`}
     <h2>Meine Todos</h2>
     ${todos.length
@@ -1024,6 +1160,11 @@ function navView() {
     `<button class="${state.tab === id ? "active" : ""}" data-action="tab" data-tab="${id}"><span>${icon}</span>${label}</button>`).join("")}</nav>`;
 }
 
+// Kopf eines Fensters mit Titel und Schließen-Knopf
+function sheetTop(title) {
+  return `<div class="sheet-top"><h2>${esc(title)}</h2><button type="button" class="link" data-action="close">Schließen</button></div>`;
+}
+
 // Auswahl „Anstrengung“ (leer = automatisch)
 function effortSelect(value) {
   return `<select name="effort">
@@ -1045,7 +1186,7 @@ function taskSheet() {
   return `
     <div class="sheet-bg" data-action="close">
       <form id="task" class="sheet">
-        <h2>${t.id ? "Aufgabe bearbeiten" : "Neue Aufgabe"}</h2>
+        ${sheetTop(t.id ? "Aufgabe bearbeiten" : "Neue Aufgabe")}
         <label>Name</label><input name="name" value="${esc(t.name)}" required>
         <label>Raum oder Routine</label>
         <select name="room">
@@ -1065,8 +1206,9 @@ function taskSheet() {
         <input name="robotDays" type="number" inputmode="decimal" min="0.1" step="any" value="${t.robotDays ? round1(t.robotDays / unit) : ""}" placeholder="gleiche Einheit wie oben">
         <div class="row">
           <div><label>Anstrengung</label>${effortSelect(t.effort)}</div>
-          <div><label>Energie 🔋</label><input name="energy" type="number" inputmode="numeric" min="1" value="${t.energy || ""}" placeholder="auto: ${energyOf({ ...t, energy: null })}"></div>
         </div>
+        <label>Energie 🔋 (leer = automatisch)</label>
+        <input name="energy" type="number" inputmode="numeric" min="1" value="${t.energy || ""}" placeholder="automatisch: ${energyOf({ ...t, energy: null })}">
         <button class="btn">Speichern</button>
         ${t.id ? `<button type="button" class="btn danger" data-action="delete-task">Löschen</button>` : ""}
         <button type="button" class="btn secondary" data-action="close">Abbrechen</button>
@@ -1081,7 +1223,7 @@ function todoSheet() {
   return `
     <div class="sheet-bg" data-action="close">
       <form id="todo" class="sheet">
-        <h2>${t.id ? "Todo" : "Neues Todo"}</h2>
+        ${sheetTop(t.id ? "Todo" : "Neues Todo")}
         <label>Titel</label><input name="title" value="${esc(t.title)}" required>
         <label>Rubrik</label>
         <select name="category">
@@ -1098,10 +1240,11 @@ function todoSheet() {
         <div class="row">
           <div><label>Dauer (min)</label><input name="minutes" type="number" inputmode="numeric" min="1" value="${t.minutes || ""}" placeholder="10"></div>
           <div><label>Anstrengung</label>${effortSelect(t.effort)}</div>
-          <div><label>Energie 🔋</label><input name="energy" type="number" inputmode="numeric" min="1" value="${t.energy || ""}" placeholder="auto: ${energyOf({ ...t, energy: null })}"></div>
         </div>
+        <label>Energie 🔋 (leer = automatisch)</label>
+        <input name="energy" type="number" inputmode="numeric" min="1" value="${t.energy || ""}" placeholder="automatisch: ${energyOf({ ...t, energy: null })}">
         <label>Notizen</label>
-        <textarea name="notes" rows="4" placeholder="z. B. Öl 10W-30, Ölfilter schon bestellt">${esc(t.notes || "")}</textarea>
+        <textarea name="notes" rows="4">${esc(t.notes || "")}</textarea>
         <button class="btn">Speichern</button>
         ${t.id ? `<button type="button" class="btn energy" data-action="todo-done-sheet" data-id="${t.id}">Erledigt</button>` : ""}
         ${t.id ? `<button type="button" class="btn danger" data-action="delete-todo">Löschen</button>` : ""}
@@ -1119,7 +1262,7 @@ function slotSheet() {
   return `
     <div class="sheet-bg" data-action="close">
       <form id="slot" class="sheet">
-        <h2>Putzslot</h2>
+        ${sheetTop("Putzslot")}
         <label>Nur diese Woche (leer = Standardtermin)</label>
         <input name="thisWeek" type="datetime-local" value="${current.moved ? local(current.at) : ""}">
         <h2>Standardtermin jede Woche</h2>
@@ -1142,12 +1285,20 @@ document.addEventListener("click", (e) => {
   const el = e.target.closest("[data-action]");
   if (!el) return;
   const a = el.dataset.action;
+  if (!state.sheet) state.scrollBeforeSheet = window.scrollY;
 
   // Klick auf den grauen Hintergrund schließt das Fenster, Klick ins Fenster nicht
   if (a === "close" && el.classList.contains("sheet-bg") && e.target !== el) return;
 
-  if (a === "done") completeTask(el.dataset.id);
-  if (a === "todo-done") completeTodo(el.dataset.id);
+  if (a === "done" || a === "todo-done") {
+    // Kurze Animation, danach erst speichern (sonst verschwindet die Zeile sofort)
+    if (el.disabled) return;
+    el.disabled = true;
+    el.classList.add("pop");
+    el.closest(".task")?.classList.add("leaving");
+    const id = el.dataset.id;
+    setTimeout(() => (a === "done" ? completeTask(id) : completeTodo(id)), 450);
+  }
   if (a === "todo-done-sheet") { completeTodo(el.dataset.id); closeSheet(); }
   if (a === "edit-task") { state.sheet = { type: "task", data: { ...state.tasks.find((t) => t.id === el.dataset.id) } }; render(); }
   if (a === "new-task") {
@@ -1159,7 +1310,11 @@ document.addEventListener("click", (e) => {
   if (a === "new-todo") { state.sheet = { type: "todo", data: { title: "", category: null } }; render(); }
   if (a === "slot-edit") { state.sheet = { type: "slot" }; render(); }
   if (a === "slot-start") startSlot();
-  if (a === "slot-stop") stopSlot();
+  if (a === "slot-pause") pauseSlot();
+  if (a === "slot-end") endSlot();
+  if (a === "slot-mode") setDoc(doc(db, "settings", "main"), { slotMode: el.dataset.mode }, { merge: true });
+  if (a === "slot-edit-picks") { state.slotEditing = !state.slotEditing; render(); }
+  if (a === "slot-pick") toggleSlotPick(el.dataset.id);
   if (a === "close") closeSheet();
   if (a === "delete-task") deleteTask();
   if (a === "delete-todo") deleteTodo();
@@ -1184,6 +1339,15 @@ document.addEventListener("change", (e) => {
   if (a === "robot") setDoc(doc(db, "settings", "main"), { robot: e.target.checked }, { merge: true });
   if (a === "theme") { localStorage.setItem("theme", e.target.value); applyTheme(); }
   if (a === "strictness") setStrictness(e.target.dataset.area, e.target.value);
+});
+
+// Energie-Vorschau sofort anpassen, wenn Dauer oder Anstrengung geändert werden
+document.addEventListener("input", (e) => {
+  const form = e.target.form;
+  if (!form || !["task", "todo"].includes(form.id) || !["minutes", "effort"].includes(e.target.name)) return;
+  const f = new FormData(form);
+  const auto = energyOf({ minutes: Number(f.get("minutes")) || null, effort: Number(f.get("effort")) || null });
+  form.elements.energy.placeholder = `automatisch: ${auto}`;
 });
 
 document.addEventListener("submit", async (e) => {

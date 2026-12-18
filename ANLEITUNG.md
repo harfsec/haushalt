@@ -1,6 +1,6 @@
 # Haushalts-App – Einrichtung (Version 2)
 
-Version 2 kann: **Heute** (alles Fällige plus eigene Todos, Energie-Akku mit Morgenfrage und Wochenansicht), **Haushalt** (Räume und Routinen mit gewichteten Balken, Anspruch pro Raum, flexibler Putzslot mit Timer), **Meins** (private Todos mit Dumpliste, Rubriken, Terminen, Wiederholung und Notizen), **Verlauf** (nach Tagen, Filter pro Person), **Einstellungen** (Erscheinungsbild hell, dunkel oder automatisch, Roboter, Putzslot). Punkte 🍃 für die Fairness, Energie 🔋 für einen selbst.
+Version 2 kann: **Heute** (alles Fällige plus eigene Todos, Energie-Akku mit Morgenfrage und Wochenansicht), **Haushalt** (Räume und Routinen mit gewichteten Balken, Anspruch pro Raum, flexibler Putzslot mit Timer), **Meins** (private Todos mit Dumpliste, Rubriken, Terminen, Wiederholung und Notizen), **Verlauf** (Woche, Monat, Jahr mit Grafiken und Zahlen für beide), **Profil** (Bild, Level, stressige Phase), **Einstellungen** (Erscheinungsbild, Roboter, Putzslot, KI-Sortierung, Admin-Bereich mit Datenbank-Reset). Punkte 🍃 für die Fairness, Energie 🔋 für einen selbst.
 
 ## Update von Version 1 auf Version 2 (einmalig, ca. 3 min)
 
@@ -12,6 +12,10 @@ Damit die privaten Todos wirklich nur für die eigene Person lesbar sind, müsse
 4. „Veröffentlichen“.
 
 Beim ersten Öffnen von Version 2 ergänzt die App automatisch Büro, Extrazimmer und Garage. Bestehende Aufgaben und der Verlauf bleiben erhalten.
+
+## Update B: Regeln für die Statistik (einmalig, ca. 2 min)
+
+Update B speichert Tageszahlen in einer neuen Sammlung `stats`. Dafür die Regeln noch einmal erneuern, genau wie oben: Inhalt von `firestore.rules` einfügen, eure zwei E-Mail-Adressen eintragen, „Veröffentlichen“. Ohne diesen Schritt bleibt die Statistik leer.
 
 ## Teil A: Firebase einrichten (ca. 15 min, am besten am Computer)
 
@@ -41,6 +45,23 @@ Jede Änderung, die Claude ins Repo lädt, ist danach automatisch nach 1–2 Min
 3. App vom Home-Bildschirm starten, „Konto anlegen“ mit der E-Mail aus den Regeln, Namen eingeben.
 4. Beim allerersten Start legt die App den Aufgabenkatalog automatisch an. Alle Aufgaben starten „frisch“.
 
+## Teil D: KI-Sortierung einschalten (einmalig, ca. 10 min, am Computer)
+
+Voraussetzung: Blaze-Tarif ist aktiv und du hast einen API-Schlüssel von console.anthropic.com. Den Schlüssel **nirgends** in GitHub oder in die App einfügen, nur in Schritt 4.
+
+1. https://shell.cloud.google.com öffnen (mit demselben Google-Konto wie Firebase). Unten erscheint ein schwarzes Terminal.
+2. Diese Zeile einfügen und Enter:
+   `git clone https://github.com/harfsec/haushalt && cd haushalt/functions && npm install && cd ..`
+3. Anmelden: `npx firebase-tools login --no-localhost`
+   Fragen mit `Y` beantworten, den angezeigten Link öffnen, anmelden, den Code zurück ins Terminal kopieren.
+4. Schlüssel sicher hinterlegen: `npx firebase-tools functions:secrets:set ANTHROPIC_API_KEY --project haushalts-app-91a5d`
+   Wenn gefragt wird, den Schlüssel einfügen (man sieht beim Tippen nichts, das ist normal) und Enter.
+5. Hochladen: `npx firebase-tools deploy --only functions --project haushalts-app-91a5d --force`
+   Das dauert beim ersten Mal ein paar Minuten. Am Ende steht „Deploy complete!“.
+6. In der App: Einstellungen > „KI-Sortierung“ einschalten. In „Meins“ erscheint dann über der Dumpliste der Knopf „✨ Sortieren“.
+
+Kosten: Die App nutzt das günstigste Modell (Claude Haiku 5.5). Ein Sortiervorgang kostet weniger als 0,1 Cent. In der Anthropic-Konsole kannst du zusätzlich ein Ausgabelimit pro Monat setzen.
+
 ## Dateien
 
 | Datei | Inhalt |
@@ -53,3 +74,5 @@ Jede Änderung, die Claude ins Repo lädt, ist danach automatisch nach 1–2 Min
 | `firestore.rules` | wer Daten lesen und schreiben darf |
 | `sw.js`, `manifest.webmanifest`, `icons/` | damit es sich wie eine App verhält |
 | `vendor/firebase.js` | Firebase-Bibliothek (nicht bearbeiten) |
+| `functions/` | KI-Sortierung auf dem Server (Teil D) |
+| `firebase.json`, `.firebaserc` | Einstellungen fürs Hochladen der KI-Funktion |

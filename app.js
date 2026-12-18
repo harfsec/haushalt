@@ -1,5 +1,5 @@
 // =====================================================================
-// Haushalts-App – Version 2
+// Haushalts-App – Version 2 (mit Statistik, Profil, Level, KI-Sortierung)
 // Heute, Haushalt (Räume und Routinen), Meins (private Todos mit
 // Dumpliste), Verlauf, Einstellungen. Punkte 🍃 für die Fairness im
 // Haushalt, Energie 🔋 für einen selbst, flexibler Putzslot mit Timer.
@@ -17,7 +17,7 @@ import {
   initializeApp, getAuth, onAuthStateChanged, signInWithEmailAndPassword,
   createUserWithEmailAndPassword, signOut, setPersistence, browserLocalPersistence,
   initializeFirestore, persistentLocalCache, collection, doc, onSnapshot, query, where,
-  addDoc, setDoc, updateDoc, deleteDoc, writeBatch, runTransaction,
+  addDoc, setDoc, updateDoc, deleteDoc, writeBatch, runTransaction, getDocs, increment,
 } from "./vendor/firebase.js";
 import { firebaseConfig } from "./firebase-config.js";
 import { CATALOG, ROUTINES, OUTSIDE, NEW_IN_V2 } from "./catalog.js";
@@ -65,6 +65,14 @@ const REPEATS = [[0, "nicht wiederholen"], [1, "täglich"], [7, "wöchentlich"],
 const WEEKDAYS = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"];
 const DEFAULT_SLOT = { weekday: 5, time: "10:00", minutes: 120 }; // Samstag 10 Uhr, 2 Stunden
 
+// EP und Level (nur zum Spaß): EP gibt es nur für Haushaltsaufgaben,
+// pro Aufgabe nur einmal pro Intervall und höchstens 300 EP am Tag.
+const XP_PER_POINT = 10;
+const XP_DAILY_CAP = 300;
+
+// Adresse der KI-Funktion bei Firebase (siehe functions/index.js)
+const AI_URL = `https://europe-west3-${firebaseConfig.projectId}.cloudfunctions.net/sortTodos`;
+
 // Alles, was die App gerade weiß, steht in diesem einen Objekt.
 const state = {
   user: null,          // angemeldete Person (Firebase)
@@ -83,6 +91,15 @@ const state = {
   openAreas: new Set(),   // aufgeklappte Räume und Routinen
   showWeek: false,        // Wochenansicht der Energie aufgeklappt?
   slotEditing: false,     // Putzslot: Auswahl „Selbst wählen“ gerade in Bearbeitung?
+  slotOpen: false,        // Putzslot-Kachel aufgeklappt (Planen vor dem Start)?
+  stats: {},              // dayKey -> { uid: { points, xp, energyHousehold, energyOwn, count, minutes } }
+  statsLoaded: false,
+  completionsLoaded: false,
+  energyLogLoaded: false,
+  statsPeriod: "woche",   // woche | monat | jahr
+  statsOffset: 0,         // 0 = aktuelle Periode, -1 = davor …
+  scrollToDay: null,      // nach dem Zeichnen zu diesem Tag im Verlauf springen
+  aiBusy: false,          // KI sortiert gerade
   sheet: null,            // offenes Fenster: { type: "task" | "todo" | "slot", data }
   lastAction: null,       // für „Rückgängig“
   authError: "",
@@ -286,13 +303,15 @@ function slotState() {
   const saved = state.settings.slotWeek;
   const cur = saved && saved.weekKey === plan.weekKey
     ? saved
-    : { weekKey: plan.weekKey, usedMin: 0, status: "open", selected: [], firstStartedAt: null };
+    : { weekKey: plan.weekKey, usedMin: 0, status: "open", selected: [], firstStartedAt: null, sessions: 0 };
   const running = cur.status === "running";
   const used = (cur.usedMin || 0) + (running ? (Date.now() - cur.startedAt) / 60000 : 0);
   const leftMin = Math.max(0, Math.ceil(plan.minutes - used));
-  // Ist die Zeit abgelaufen, gilt der Slot als erledigt
-  const status = running && leftMin === 0 ? "done" : cur.status;
-  return { ...plan, ...cur, selected: cur.selected || [], status, leftMin, usedNow: used };
+  // Ist die Zeit abgelaufen, gilt der Slot als erledigt (und zählt mit)
+  const timeUp = running && leftMin === 0;
+  const status = timeUp ? "done" : cur.status;
+  const sessions = (cur.sessions || 0) + (timeUp ? 1 : 0);
+  return { ...plan, ...cur, selected: cur.selected || [], status, leftMin, usedNow: used, sessions };
 }
 
 // Wie viele Tage hat die Woche noch (heute mitgezählt, bis Sonntag)?
@@ -349,7 +368,7 @@ onAuthStateChanged(auth, (user) => {
   // Einstellungen (beim allerersten Start: Katalog anlegen)
   unsubscribers.push(onSnapshot(doc(db, "settings", "main"), (snap) => {
     if (!snap.exists()) seedCatalog();
-    else { state.settings = snap.data(); state.settingsLoaded = true; migrateToV2(); }
+    else { state.settings = snap.data(); state.settingsLoaded = true; migrateToV2(); migrateToV3(); }
     render();
   }, showDbError));
 
@@ -366,6 +385,8 @@ onAuthStateChanged(auth, (user) => {
     query(collection(db, "completions"), where("at", ">=", since)),
     (snap) => {
       state.completions = snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => b.at - a.at);
+      state.completionsLoaded = true;
+      migrateToV3();
       render();
     }, showDbError));
 
@@ -374,6 +395,18 @@ onAuthStateChanged(auth, (user) => {
     query(collection(db, "energyLog"), where("at", ">=", since)),
     (snap) => {
       state.energyLog = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      state.energyLogLoaded = true;
+      migrateToV3();
+      render();
+    }, showDbError));
+
+  // Tageszahlen für die Statistik (ein Dokument pro Tag, etwa 400 Tage zurück)
+  unsubscribers.push(onSnapshot(
+    query(collection(db, "stats"), where("date", ">=", dayKey(Date.now() - 400 * DAY))),
+    (snap) => {
+      state.stats = {};
+      snap.forEach((d) => (state.stats[d.id] = d.data()));
+      state.statsLoaded = true;
       render();
     }, showDbError));
 
@@ -416,7 +449,7 @@ async function seedCatalog() {
     const ref = doc(db, "settings", "main");
     const snap = await tx.get(ref);
     if (snap.exists()) return;
-    tx.set(ref, { robot: true, version: 2, slot: DEFAULT_SLOT });
+    tx.set(ref, { robot: true, version: 3, slot: DEFAULT_SLOT });
     const now = Date.now(); // alles startet „frisch“, damit es am ersten Tag nicht überall rot ist
     for (const t of CATALOG) tx.set(doc(collection(db, "tasks")), catalogTask(t, now));
   });
@@ -454,28 +487,95 @@ async function migrateToV2() {
   }
 }
 
+// Einmaliger Umbau auf Version 3: Tageszahlen für die Statistik aus den
+// vorhandenen Einträgen der letzten 30 Tage nachtragen, EP-Startwerte setzen.
+let migrating3 = false;
+async function migrateToV3() {
+  if (migrating3 || !state.settingsLoaded || !state.completionsLoaded || !state.energyLogLoaded) return;
+  if ((state.settings.version || 1) !== 2) return; // erst nach Version 2, und nur einmal
+  migrating3 = true;
+  try {
+    const days = {};
+    const add = (at, uid, values) => {
+      const key = dayKey(at);
+      const d = (days[key] ||= { date: key });
+      const u = (d[uid] ||= { points: 0, xp: 0, energyHousehold: 0, energyOwn: 0, count: 0, minutes: 0 });
+      for (const [k, v] of Object.entries(values)) u[k] += v;
+    };
+    const xpTotal = {};
+    for (const c of state.completions) {
+      const xp = (c.points || 0) * XP_PER_POINT;
+      add(c.at, c.by, { points: c.points || 0, xp, energyHousehold: c.energy ?? energyOf(c), count: 1, minutes: c.minutes || 0 });
+      xpTotal[c.by] = (xpTotal[c.by] || 0) + xp;
+    }
+    for (const e of state.energyLog) add(e.at, e.by, { energyOwn: e.energy, count: 1 });
+    await runTransaction(db, async (tx) => {
+      const ref = doc(db, "settings", "main");
+      const snap = await tx.get(ref);
+      if ((snap.data()?.version || 1) !== 2) return; // der/die andere war schneller
+      for (const [key, data] of Object.entries(days)) tx.set(doc(db, "stats", key), data);
+      for (const [uid, xp] of Object.entries(xpTotal)) {
+        if (state.members[uid]) tx.set(doc(db, "members", uid), { xp }, { merge: true });
+      }
+      tx.set(ref, { version: 3 }, { merge: true });
+    });
+  } finally {
+    migrating3 = false;
+  }
+}
+
 // ---------------------------------------------------------------------
 // 4. Aktionen
 // ---------------------------------------------------------------------
+// Tageszahlen ändern (beim Abhaken +, bei „Rückgängig“ −)
+function statsChange(batch, at, uid, values, sign = 1) {
+  const key = dayKey(at);
+  const inc = { date: key, [uid]: {} };
+  for (const [k, v] of Object.entries(values)) inc[uid][k] = increment(sign * v);
+  batch.set(doc(db, "stats", key), inc, { merge: true });
+}
+
+// Wie viele EP gibt diese Aufgabe gerade?
+// Nur wenn sie seit mindestens dem halben Intervall nicht erledigt wurde (gegen Mehrfach-Abhaken)
+// und das Tageslimit noch nicht erreicht ist.
+function xpFor(task, uid) {
+  const sinceLast = Date.now() - (task.lastDoneAt || 0);
+  if (task.lastDoneBy && sinceLast < intervalDays(task) * DAY * 0.5) return 0;
+  const today = state.stats[todayKey()]?.[uid]?.xp || 0;
+  return Math.max(0, Math.min(points(task.minutes) * XP_PER_POINT, XP_DAILY_CAP - today));
+}
+
 async function completeTask(taskId) {
   const task = state.tasks.find((t) => t.id === taskId);
   if (!task) return;
+  const uid = state.user.uid;
   const now = Date.now();
   const energy = energyOf(task);
-  const ref = await addDoc(collection(db, "completions"), {
-    taskId, taskName: task.name, room: task.room,
-    by: state.user.uid, at: now,
-    minutes: task.minutes, points: points(task.minutes), energy,
+  const pts = points(task.minutes);
+  const xp = xpFor(task, uid);
+  const values = { points: pts, xp, energyHousehold: energy, count: 1, minutes: task.minutes };
+
+  const batch = writeBatch(db);
+  const ref = doc(collection(db, "completions"));
+  batch.set(ref, {
+    taskId, taskName: task.name, room: task.room, by: uid, at: now,
+    minutes: task.minutes, points: pts, energy, xp,
   });
+  batch.update(doc(db, "tasks", taskId), { lastDoneAt: now, lastDoneBy: uid });
+  statsChange(batch, now, uid, values);
+  if (xp) batch.set(doc(db, "members", uid), { xp: increment(xp) }, { merge: true });
+  await batch.commit();
+
   const prev = { lastDoneAt: task.lastDoneAt, lastDoneBy: task.lastDoneBy };
   state.lastAction = async () => {
-    const batch = writeBatch(db);
-    batch.delete(ref);
-    batch.update(doc(db, "tasks", taskId), prev);
-    await batch.commit();
+    const b = writeBatch(db);
+    b.delete(ref);
+    b.update(doc(db, "tasks", taskId), prev);
+    statsChange(b, now, uid, values, -1);
+    if (xp) b.set(doc(db, "members", uid), { xp: increment(-xp) }, { merge: true });
+    await b.commit();
   };
-  await updateDoc(doc(db, "tasks", taskId), { lastDoneAt: now, lastDoneBy: state.user.uid });
-  showToast(`${task.name} erledigt · 🍃 +${points(task.minutes)} · 🔋 ${energy}`, "Rückgängig", undoLast);
+  showToast(`${task.name} erledigt · 🍃 +${pts} · 🔋 ${energy}${xp ? ` · ⭐ +${xp}` : ""}`, "Rückgängig", undoLast);
 }
 
 // Eigenes Todo abhaken. Wiederkehrende Todos springen auf den nächsten Termin.
@@ -497,12 +597,15 @@ async function completeTodo(todoId) {
   } else {
     batch.update(todoRef, { done: true, doneAt: now });
   }
+  const values = { energyOwn: energy, count: 1 }; // nur Zahlen, ohne Titel
+  statsChange(batch, now, uid, values);
   await batch.commit();
   state.lastAction = async () => {
     const b = writeBatch(db);
     b.delete(logRef);
     b.delete(energyRef);
     b.update(todoRef, prev);
+    statsChange(b, now, uid, values, -1);
     await b.commit();
   };
   showToast(`${todo.title} erledigt · 🔋 ${energy}`, "Rückgängig", undoLast);
@@ -628,6 +731,7 @@ async function saveSlotWeek(changes) {
   const next = {
     weekKey: cur.weekKey, usedMin: cur.usedMin || 0, status: cur.status,
     selected: cur.selected, firstStartedAt: cur.firstStartedAt || null, startedAt: cur.startedAt || null,
+    sessions: cur.sessions || 0,
     ...changes,
   };
   await updateDoc(doc(db, "settings", "main"), { slotWeek: next });
@@ -638,6 +742,7 @@ async function startSlot() {
   const cur = slotState();
   const now = Date.now();
   if (cur.status === "done") {
+    // weiterer Slot in derselben Woche: volle Zeit, Zähler bleibt
     return saveSlotWeek({ status: "running", startedAt: now, usedMin: 0, firstStartedAt: now, selected: [] });
   }
   await saveSlotWeek({ status: "running", startedAt: now, firstStartedAt: cur.firstStartedAt || now });
@@ -649,11 +754,19 @@ async function pauseSlot() {
   await saveSlotWeek({ status: "paused", usedMin: cur.usedNow, startedAt: null });
 }
 
-// Beenden: Slot ist für diese Woche erledigt
-async function endSlot() {
+// Fertig: Slot ist für diese Woche erledigt, der Zähler geht eins hoch
+async function finishSlot() {
   const cur = slotState();
-  await saveSlotWeek({ status: "done", usedMin: cur.usedNow, startedAt: null });
   state.slotEditing = false;
+  closeSheet();
+  await saveSlotWeek({ status: "done", usedMin: cur.usedNow, startedAt: null, sessions: (cur.sessions || 0) + 1 });
+}
+
+// Abbrechen: Session beenden und die Zeit wieder auf voll setzen (zählt nicht als erledigt)
+async function resetSlot() {
+  state.slotEditing = false;
+  closeSheet();
+  await saveSlotWeek({ status: "open", usedMin: 0, startedAt: null, firstStartedAt: null });
 }
 
 async function toggleSlotPick(taskId) {
@@ -709,10 +822,15 @@ function render() {
   if (!state.members[state.user.uid]) return (app.innerHTML = nameView());
 
   const views = { heute: todayView, haushalt: haushaltView, meins: meinsView, verlauf: historyView, einstellungen: settingsView };
-  const sheets = { task: taskSheet, todo: todoSheet, slot: slotSheet };
+  const sheets = { task: taskSheet, todo: todoSheet, slot: slotSheet, slotEnd: slotEndSheet,
+    reset: resetSheet, profile: profileSheet, ai: aiSheet };
   app.innerHTML = headerView() + views[state.tab]() + navView() + (state.sheet ? sheets[state.sheet.type]() : "");
   // Solange ein Fenster offen ist, scrollt nur das Fenster, nicht die Liste dahinter
   document.body.classList.toggle("sheet-open", !!state.sheet);
+  if (state.scrollToDay) {
+    document.getElementById(`day-${state.scrollToDay}`)?.scrollIntoView({ block: "start" });
+    state.scrollToDay = null;
+  }
 }
 
 function loginView() {
@@ -738,9 +856,18 @@ function nameView() {
     </form>`;
 }
 
-function avatar(uid) {
-  const i = Object.keys(state.members).sort().indexOf(uid);
-  return `<div class="avatar ${i === 1 ? "b" : ""}" title="${esc(memberName(uid))}">${esc(memberName(uid)[0])}</div>`;
+// Farbe einer Person (bleibt immer gleich, egal wer angemeldet ist)
+function personColor(uid) {
+  return Object.keys(state.members).sort().indexOf(uid) === 1 ? "var(--person-b)" : "var(--accent)";
+}
+
+// Rundes Profilbild oder Buchstabe. Antippen öffnet die Profilansicht.
+function avatar(uid, { big = false } = {}) {
+  const photo = state.members[uid]?.photo;
+  const cls = `avatar ${big ? "big" : ""}`;
+  const action = big ? "" : `data-action="profile" data-uid="${uid}"`;
+  if (photo) return `<img class="${cls}" src="${esc(photo)}" alt="${esc(memberName(uid))}" ${action}>`;
+  return `<div class="${cls}" style="background:${personColor(uid)}" title="${esc(memberName(uid))}" ${action}>${esc(memberName(uid)[0])}</div>`;
 }
 
 // Datum und Punkte von heute 🍃 pro Person (ich zuerst), z. B. „🍃 6 (T)  🍃 4 (L)“
@@ -843,17 +970,19 @@ function weekChart(uid) {
 }
 
 // Putzslot-Karte. Auf „Heute“ kompakt (compact), im Haushalt-Tab vollständig.
+// Zugeklappt öffnet ein Tipp irgendwo auf die Kachel die Aufgabenliste (zum Planen vor dem Start).
 function slotCard({ compact = false } = {}) {
   const slot = slotState();
   const isToday = dayKey(slot.at) === todayKey();
   const when = `${isToday ? "heute" : dateText(slot.at, { weekday: "short", day: "numeric", month: "numeric" })}, ${timeText(slot.at)}`;
   const isSunday = daysLeftInWeek() === 1;
+  const sessionsText = slot.sessions ? `${slot.sessions}× erledigt diese Woche` : "";
 
-  // Erledigt: nur ein kurzer Hinweis, ein weiterer Slot ist möglich
+  // Erledigt: kurzer Hinweis mit Zähler, ein weiterer Slot ist möglich
   if (slot.status === "done") {
     return `
       <div class="card slot done">
-        <div class="room-head"><span class="name">✓ Putzslot diese Woche erledigt</span>
+        <div class="room-head"><span class="name">✓ Putzslot diese Woche erledigt${slot.sessions > 1 ? ` (${slot.sessions}×)` : ""}</span>
           <button class="link" data-action="slot-start">Weiteren starten</button></div>
       </div>`;
   }
@@ -863,7 +992,7 @@ function slotCard({ compact = false } = {}) {
   if (slot.status === "running") {
     return `
       <div class="card slot running">
-        <div class="room-head"><span class="name">⏱ Putzslot läuft</span><span class="slot-left">noch ${durationText(slot.leftMin)}</span></div>
+        <div class="room-head"><span class="name">⏱ Putzslot läuft${slot.sessions ? ` · ${slot.sessions + 1}. Mal` : ""}</span><span class="slot-left">noch ${durationText(slot.leftMin)}</span></div>
         <div class="bar"><div class="fresh" style="width:${Math.round((slot.leftMin / slot.minutes) * 100)}%"></div></div>
         ${slotTaskList(slot)}
         <div class="row">
@@ -878,27 +1007,53 @@ function slotCard({ compact = false } = {}) {
   const past = !paused && Date.now() > slot.at;
   const title = paused ? "⏸ Putzslot pausiert" : `🧹 Putzslot ${past ? "noch offen" : esc(when)}`;
   const warn = isSunday && slot.leftMin > 0 ? `<p class="hint">Heute ist der letzte Tag der Woche.</p>` : "";
+  const open = state.slotOpen;
+  const startBtn = `<button class="link" data-action="slot-start">${paused ? "Weitermachen" : "Starten"}</button>`;
+  // Zugeklappt: ganze Kachel tippbar. Aufgeklappt: nur der Kopf (damit Tipps in der Liste nichts zuklappen)
+  const cardAction = open ? "" : `data-action="slot-toggle"`;
+  const headAction = open ? `data-action="slot-toggle"` : "";
+  const more = `<span class="muted small">${open ? "▾" : "▸ Aufgaben planen"}</span>`;
+
   if (compact) {
     return `
-      <div class="card slot">
-        <div class="room-head"><span class="name">${title}</span>
-          <button class="link" data-action="slot-start">${paused ? "Weitermachen" : "Starten"}</button></div>
-        <div class="muted">${left}</div>
+      <div class="card slot tappable" ${cardAction}>
+        <div class="room-head" ${headAction}><span class="name">${title}</span>${startBtn}</div>
+        <div class="row-between" ${headAction}><span class="muted">${left}</span>${more}</div>
+        ${sessionsText ? `<div class="muted">${sessionsText}</div>` : ""}
         ${warn}
+        ${open ? slotTaskList(slot) : ""}
       </div>`;
   }
   return `
-    <div class="card slot">
-      <div class="room-head">
+    <div class="card slot tappable" ${cardAction}>
+      <div class="room-head" ${headAction}>
         <span class="name">${title}</span>
         <span class="muted">${paused ? "" : `${durationText(slot.minutes)}${slot.moved ? " · verschoben" : ""}`}</span>
       </div>
-      <div class="muted">${left}${!paused && past ? ` · geplant war ${esc(when)}` : ""}</div>
+      <div class="row-between" ${headAction}><span class="muted">${left}${!paused && past ? ` · geplant war ${esc(when)}` : ""}</span>${more}</div>
+      ${sessionsText ? `<div class="muted">${sessionsText}</div>` : ""}
       ${warn}
-      ${paused ? slotTaskList(slot) : ""}
+      ${open ? slotTaskList(slot) : ""}
       <div class="row">
         <button class="btn secondary" data-action="${paused ? "slot-end" : "slot-edit"}">${paused ? "Beenden" : "Verschieben"}</button>
         <button class="btn" data-action="slot-start">${paused ? "Weitermachen" : "Jetzt starten"}</button>
+      </div>
+    </div>`;
+}
+
+// Abfrage beim Beenden: fertig oder abbrechen?
+function slotEndSheet() {
+  const slot = slotState();
+  return `
+    <div class="sheet-bg" data-action="close">
+      <div class="sheet">
+        ${sheetTop("Putzslot beenden")}
+        <p class="muted">Bisher ${durationText(slot.usedNow)} geputzt, noch ${durationText(slot.leftMin)} übrig.</p>
+        <button class="btn" data-action="slot-finish">Fertig: Slot für diese Woche abschließen</button>
+        <p class="muted small-note">Zählt als erledigt. Ein weiterer Slot ist trotzdem möglich.</p>
+        <button class="btn secondary" data-action="slot-reset">Abbrechen und Zeit zurücksetzen</button>
+        <p class="muted small-note">Die Session zählt nicht, die volle Zeit steht wieder zur Verfügung.</p>
+        <button class="btn secondary" data-action="close">Weiter putzen</button>
       </div>
     </div>`;
 }
@@ -1066,17 +1221,184 @@ function meinsView() {
       <button class="btn">In die Liste</button>
     </form>
     ${groups.map(([name, items, isInbox]) => `
-      <h2>${esc(name)} <span class="muted">${items.length}</span></h2>
-      ${isInbox ? `<p class="muted">Tippe auf einen Eintrag, um ihm eine Rubrik zu geben.</p>` : ""}
+      <div class="row-between group-head"><h2>${esc(name)} <span class="muted">${items.length}</span></h2>
+        ${isInbox && state.settings.ai ? `<button class="btn small ai-btn" data-action="ai-sort" ${state.aiBusy ? "disabled" : ""}>${state.aiBusy ? "KI sortiert …" : "✨ Sortieren"}</button>` : ""}</div>
+      ${isInbox ? `<p class="muted">Tippe auf einen Eintrag, um ihm eine Rubrik zu geben${state.settings.ai ? ", oder lass die KI Vorschläge machen" : ""}.</p>` : ""}
       <div class="card ${isInbox ? "inbox" : ""}">${items.map(todoRow).join("")}</div>`).join("")
     || `<div class="card empty">Kopf ist leer. Schön!</div>`}
     <button class="btn secondary" data-action="new-todo">+ Todo mit Details</button>`;
 }
 
-// Verlauf der letzten 30 Tage, nach Tagen gruppiert, mit Filter
+// ----- Statistik -----
+
+const MONTHS = ["Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"];
+
+// Gewählter Zeitraum (Woche, Monat oder Jahr) mit seinen Balken (Tage oder Monate)
+function statsRange() {
+  const now = new Date();
+  const off = state.statsOffset;
+  const buckets = [];
+  let from, to, label;
+  if (state.statsPeriod === "woche") {
+    const d = new Date(startOfWeek());
+    d.setDate(d.getDate() + off * 7);
+    from = d.getTime();
+    for (let i = 0; i < 7; i++) {
+      const a = new Date(from); a.setDate(a.getDate() + i);
+      const b = new Date(a); b.setDate(b.getDate() + 1);
+      buckets.push({ from: a.getTime(), to: b.getTime(), label: WEEKDAYS[i].slice(0, 2) });
+    }
+    to = buckets[6].to;
+    label = off === 0 ? "Diese Woche" : off === -1 ? "Letzte Woche"
+      : `${dateText(from, { day: "numeric", month: "numeric" })} – ${dateText(to - DAY, { day: "numeric", month: "numeric", year: "2-digit" })}`;
+  } else if (state.statsPeriod === "monat") {
+    const first = new Date(now.getFullYear(), now.getMonth() + off, 1);
+    from = first.getTime();
+    to = new Date(first.getFullYear(), first.getMonth() + 1, 1).getTime();
+    for (let a = new Date(first); a.getTime() < to; a.setDate(a.getDate() + 1)) {
+      const b = new Date(a); b.setDate(b.getDate() + 1);
+      const day = a.getDate();
+      buckets.push({ from: a.getTime(), to: b.getTime(), label: day === 1 || day % 5 === 0 ? String(day) : "" });
+    }
+    label = first.toLocaleDateString("de-DE", { month: "long", year: "numeric" });
+  } else {
+    const year = now.getFullYear() + off;
+    from = new Date(year, 0, 1).getTime();
+    to = new Date(year + 1, 0, 1).getTime();
+    for (let m = 0; m < 12; m++) {
+      buckets.push({ from: new Date(year, m, 1).getTime(), to: new Date(year, m + 1, 1).getTime(), label: MONTHS[m][0] });
+    }
+    label = String(year);
+  }
+  return { from, to, label, buckets };
+}
+
+// Summen einer Person zwischen „from“ und „to“ aus den Tageszahlen
+function sumStats(uid, from, to) {
+  const sum = { points: 0, xp: 0, energyHousehold: 0, energyOwn: 0, count: 0, minutes: 0, budgetSum: 0, budgetDays: 0 };
+  for (let d = new Date(from); d.getTime() < to; d.setDate(d.getDate() + 1)) {
+    const key = dayKey(d.getTime());
+    const v = state.stats[key]?.[uid];
+    if (v) for (const k of Object.keys(v)) if (k in sum) sum[k] += v[k] || 0;
+    const budget = energyBudget(uid, key);
+    if (budget != null) { sum.budgetSum += budget; sum.budgetDays++; }
+  }
+  return sum;
+}
+
+// Balkendiagramm als SVG. series: [{ color, values }]; stacked = übereinander statt nebeneinander
+function barChart(labels, series, { stacked = false, unit = "" } = {}) {
+  const W = 340, H = 130, top = 14, bottom = 18;
+  const n = labels.length;
+  const totals = labels.map((_, i) => stacked
+    ? series.reduce((s, ser) => s + ser.values[i], 0)
+    : Math.max(...series.map((ser) => ser.values[i])));
+  const max = Math.max(1, ...totals);
+  const slot = W / n;
+  const barW = stacked ? Math.max(2, slot * 0.6) : Math.max(1.5, (slot * 0.7) / series.length);
+  const y = (v) => H - bottom - (v / max) * (H - top - bottom);
+  let bars = "";
+  labels.forEach((_, i) => {
+    let base = 0;
+    series.forEach((ser, j) => {
+      const v = ser.values[i];
+      if (!v) return;
+      const x = stacked ? i * slot + (slot - barW) / 2 : i * slot + (slot - barW * series.length) / 2 + j * barW;
+      const y1 = stacked ? y(base + v) : y(v);
+      const y0 = stacked ? y(base) : y(0);
+      bars += `<rect x="${x.toFixed(1)}" y="${y1.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0.5, y0 - y1).toFixed(1)}" rx="1.5" fill="${ser.color}"/>`;
+      base += v;
+    });
+  });
+  const texts = labels.map((l, i) => l
+    ? `<text x="${(i * slot + slot / 2).toFixed(1)}" y="${H - 4}" text-anchor="middle">${esc(l)}</text>` : "").join("");
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img">
+    <line x1="0" x2="${W}" y1="${y(0)}" y2="${y(0)}" class="axis"/>
+    <text x="0" y="10" class="max">${Math.round(max)}${unit}</text>
+    ${bars}${texts}</svg>`;
+}
+
+// Gibt es eine stressige Phase dieser Person im Zeitraum?
+function stressNote(uid, from, to) {
+  const phases = state.members[uid]?.stress || [];
+  const hit = phases.filter((p) => keyToMs(p.from) < to && (!p.to || keyToMs(p.to) + DAY > from));
+  if (!hit.length) return "";
+  const p = hit[hit.length - 1];
+  const since = dateText(keyToMs(p.from), { day: "numeric", month: "numeric" });
+  return `<div class="muted">😮‍💨 ${esc(memberName(uid))}: stressige Phase ${p.to ? `${since} – ${dateText(keyToMs(p.to), { day: "numeric", month: "numeric" })}` : `seit ${since}`}</div>`;
+}
+
+// Verlauf: Zeitraum wählen, Zahlen für mich, die andere Person und gemeinsam, Grafiken, Einträge
 function historyView() {
   const me = state.user.uid;
+  const partner = partnerUid();
+  const people = partner ? [me, partner] : [me];
+  const range = statsRange();
   const filter = state.historyFilter;
+
+  const periods = [["woche", "Woche"], ["monat", "Monat"], ["jahr", "Jahr"]].map(([id, label]) =>
+    `<button class="${state.statsPeriod === id ? "active" : ""}" data-action="stats-period" data-period="${id}">${label}</button>`).join("");
+
+  // Zahlen-Tabelle
+  const sums = Object.fromEntries(people.map((u) => [u, sumStats(u, range.from, range.to)]));
+  const totalPoints = people.reduce((s, u) => s + sums[u].points, 0);
+  const share = (u) => (totalPoints ? ` <span class="muted">${Math.round((sums[u].points / totalPoints) * 100)} %</span>` : "");
+  const avgBudget = (u) => (sums[u].budgetDays ? Math.round(sums[u].budgetSum / sums[u].budgetDays) : "–");
+  const row = (label, fn) => `<tr><th>${label}</th>${people.map((u) => `<td>${fn(u)}</td>`).join("")}</tr>`;
+  const table = `
+    <table class="stats-table">
+      <tr><th></th>${people.map((u) => `<td class="who">${avatar(u)}<span>${esc(u === me ? "Ich" : memberName(u))}</span></td>`).join("")}</tr>
+      ${row(`<span class="points-text">🍃 Punkte</span>`, (u) => `${sums[u].points}${share(u)}`)}
+      ${row("Erledigt", (u) => sums[u].count)}
+      ${row(`<span class="energy-text">🔋 Haushalt</span>`, (u) => sums[u].energyHousehold)}
+      ${row(`<span class="energy-text">🔋 Meins</span>`, (u) => sums[u].energyOwn)}
+      ${row("Ø Akku", avgBudget)}
+      ${row("⭐ EP", (u) => sums[u].xp)}
+    </table>
+    ${people.length > 1 ? `<div class="muted">Zusammen: ${totalPoints} Punkte, ${people.reduce((s, u) => s + sums[u].count, 0)} erledigt</div>` : ""}
+    ${people.map((u) => stressNote(u, range.from, range.to)).join("")}`;
+
+  // Grafiken: Punkte pro Tag/Monat (beide nebeneinander) und Energie der gewählten Person
+  const labels = range.buckets.map((b) => b.label);
+  const pointsChart = barChart(labels, people.map((u) => ({
+    color: personColor(u), values: range.buckets.map((b) => sumStats(u, b.from, b.to).points),
+  })));
+  const energyUid = filter === "alle" ? me : filter;
+  const energyChart = barChart(labels, [
+    { color: "var(--energy)", values: range.buckets.map((b) => sumStats(energyUid, b.from, b.to).energyHousehold) },
+    { color: "var(--energy-light)", values: range.buckets.map((b) => sumStats(energyUid, b.from, b.to).energyOwn) },
+  ], { stacked: true });
+  const legend = people.map((u) => `<span><i style="background:${personColor(u)}"></i>${esc(u === me ? "Ich" : memberName(u))}</span>`).join("");
+
+  const chips = [["alle", "Alle"], [me, "Ich"], ...(partner ? [[partner, memberName(partner)]] : [])]
+    .map(([id, label]) => `<button class="chip ${filter === id ? "active" : ""}" data-action="history-filter" data-id="${id}">${esc(label)}</button>`).join("");
+
+  return `
+    <h1>Verlauf</h1>
+    <div class="segmented">${periods}</div>
+    <div class="period-nav">
+      <button class="link" data-action="stats-prev">◀</button>
+      <b>${esc(range.label)}</b>
+      <button class="link" data-action="stats-next" ${state.statsOffset >= 0 ? "disabled" : ""}>▶</button>
+    </div>
+    <div class="card">${table}</div>
+    <div class="card">
+      <div class="chart-title">🍃 Punkte</div>
+      ${pointsChart}
+      <div class="legend">${legend}</div>
+    </div>
+    <div class="card">
+      <div class="chart-title">🔋 Energie ${esc(energyUid === me ? "(ich)" : `(${memberName(energyUid)})`)}</div>
+      ${energyChart}
+      <div class="legend"><span><i style="background:var(--energy)"></i>Haushalt</span><span><i style="background:var(--energy-light)"></i>Meins</span></div>
+    </div>
+    <div class="chips">${chips}</div>
+    ${state.statsPeriod === "woche" ? entriesList(range, filter) : `<p class="muted">Einzelne Einträge siehst du in der Wochenansicht.</p>`}`;
+}
+
+// Einzelne Einträge der gewählten Woche, nach Tagen gruppiert (nur die letzten 30 Tage sind geladen)
+function entriesList(range, filter) {
+  const me = state.user.uid;
   const entries = [
     ...state.completions.map((c) => ({
       at: c.at, by: c.by, name: c.taskName, minutes: c.minutes, points: c.points,
@@ -1087,10 +1409,8 @@ function historyView() {
       at: l.at, by: me, name: l.title, minutes: l.minutes, points: 0, energy: l.energy,
       private: true, category: l.category,
     })),
-  ].filter((e) => filter === "alle" || e.by === filter).sort((a, b) => b.at - a.at);
-
-  const chips = [["alle", "Alle"], [me, "Ich"], ...(partnerUid() ? [[partnerUid(), memberName(partnerUid())]] : [])]
-    .map(([id, label]) => `<button class="chip ${filter === id ? "active" : ""}" data-action="history-filter" data-id="${id}">${esc(label)}</button>`).join("");
+  ].filter((e) => (filter === "alle" || e.by === filter) && e.at >= range.from && e.at < range.to)
+    .sort((a, b) => b.at - a.at);
 
   const days = {};
   for (const e of entries) (days[dayKey(e.at)] ||= []).push(e);
@@ -1112,15 +1432,16 @@ function historyView() {
         <div class="meta">${esc(memberName(e.by))} · ${timeText(e.at)}${e.minutes ? ` · ${e.minutes} min` : ""}${e.points ? ` · <span class="points-text">🍃 ${e.points}</span>` : ""} · <span class="energy-text">🔋 ${e.energy}</span>${e.category ? ` · ${esc(e.category)}` : ""}</div>
       </div></div>`).join("");
     return `
-      <h2>${esc(dayLabel(key))}</h2>
+      <h2 id="day-${key}">${esc(dayLabel(key))}</h2>
       <p class="muted day-sum">${list.length} erledigt · ${durationText(min)}${pts ? ` · 🍃 ${pts}` : ""} · 🔋 ${en}</p>
       <div class="card">${rows}</div>`;
   }).join("");
 
+  const old = range.to < Date.now() - 30 * DAY;
   return `
-    <h1>Verlauf</h1>
-    <div class="chips">${chips}</div>
-    ${html || `<div class="card empty">Noch nichts erledigt.</div>`}`;
+    <div class="row-between jump"><span class="muted">Zu einem Tag springen</span>
+      <input type="date" data-action="jump-day" max="${todayKey()}"></div>
+    ${html || `<div class="card empty">${old ? "Einzelne Einträge gibt es nur für die letzten 30 Tage." : "In dieser Woche noch nichts erledigt."}</div>`}`;
 }
 
 function settingsView() {
@@ -1141,16 +1462,242 @@ function settingsView() {
       <div><b>Putzslot</b><div class="muted">${WEEKDAYS[slot.weekday]}, ${esc(slot.time)} · ${durationText(slot.minutes)}</div></div>
       <span class="muted">ändern ▸</span>
     </div>
-    <form id="rename" class="card">
-      <label class="first">Dein Name</label>
-      <input name="name" value="${esc(memberName(state.user.uid))}" maxlength="20">
-      <button class="btn secondary">Speichern</button>
-    </form>
+    <div class="card switch">
+      <div><b>✨ KI-Sortierung</b><div class="muted">Erst einschalten, wenn die Einrichtung (ANLEITUNG, Teil D) erledigt ist</div></div>
+      <input type="checkbox" data-action="ai" ${state.settings.ai ? "checked" : ""}>
+    </div>
+    <div class="card switch" data-action="profile" data-uid="${state.user.uid}">
+      <div><b>Profil</b><div class="muted">Name, Bild, Level, stressige Phase</div></div>
+      <span class="muted">öffnen ▸</span>
+    </div>
     <div class="card muted">
       <p><b class="points-text">🍃 Punkte</b> (Fairness im Haushalt): 1 + 1 je angefangene 10 Minuten.</p>
       <p><b class="energy-text">🔋 Energie</b> (für dich selbst): je angefangene 10 Minuten 2 (leicht), 4 (mittel) oder 6 (schwer). Ein voller Akku hat 100. Bei jeder Aufgabe kannst du einen eigenen Wert eintragen, wenn du aus Erfahrung weißt, wie anstrengend sie ist.</p>
     </div>
-    <button class="btn secondary" data-action="logout">Abmelden</button>`;
+    <button class="btn secondary" data-action="logout">Abmelden</button>
+    <h2>Admin</h2>
+    <div class="card admin">
+      <div><b>Datenbank zurücksetzen</b><div class="muted">Löscht alle Einträge und setzt die Aufgaben auf den Standard-Katalog zurück. Mit doppelter Sicherheitsabfrage.</div></div>
+      <button class="btn danger" data-action="reset-open">Datenbank zurücksetzen</button>
+    </div>`;
+}
+
+// ----- Profil, Level -----
+
+// Level aus EP: Level 2 braucht 100 EP, jedes weitere Level 50 EP mehr als das vorige
+function levelInfo(xp) {
+  let level = 1, need = 100, rest = Math.max(0, xp || 0);
+  while (rest >= need) { rest -= need; level++; need = 100 + (level - 1) * 50; }
+  return { level, into: rest, need };
+}
+
+function openStress(uid) {
+  return (state.members[uid]?.stress || []).find((p) => !p.to);
+}
+
+function profileSheet() {
+  const uid = state.sheet.uid;
+  const me = uid === state.user.uid;
+  const m = state.members[uid] || {};
+  const lv = levelInfo(m.xp);
+  const now = new Date();
+  const week = sumStats(uid, startOfWeek(), Date.now() + DAY).points;
+  const month = sumStats(uid, new Date(now.getFullYear(), now.getMonth(), 1).getTime(), Date.now() + DAY).points;
+  const year = sumStats(uid, new Date(now.getFullYear(), 0, 1).getTime(), Date.now() + DAY).points;
+  return `
+    <div class="sheet-bg" data-action="close">
+      <div class="sheet">
+        ${sheetTop(me ? "Mein Profil" : memberName(uid))}
+        <div class="profile-head">
+          ${avatar(uid, { big: true })}
+          <div><div class="profile-name">${esc(memberName(uid))}</div>
+          <div class="level">⭐ Level ${lv.level}</div></div>
+        </div>
+        <div class="bar xp-bar"><div style="width:${Math.round((lv.into / lv.need) * 100)}%"></div></div>
+        <div class="muted">${lv.into} von ${lv.need} EP bis Level ${lv.level + 1} · insgesamt ${m.xp || 0} EP</div>
+        <div class="card stat-row">
+          <div><b class="points-text">${week}</b><span>🍃 Woche</span></div>
+          <div><b class="points-text">${month}</b><span>🍃 Monat</span></div>
+          <div><b class="points-text">${year}</b><span>🍃 Jahr</span></div>
+        </div>
+        ${openStress(uid) ? `<p class="hint">😮‍💨 Gerade eine stressige Phase (seit ${dateText(keyToMs(openStress(uid).from), { day: "numeric", month: "numeric" })}).</p>` : ""}
+        ${me ? `
+          <div class="card switch">
+            <div><b>Stressige Phase</b><div class="muted">Zeigt in der Statistik, dass gerade weniger Zeit und Kraft da ist</div></div>
+            <input type="checkbox" data-action="stress" ${openStress(uid) ? "checked" : ""}>
+          </div>
+          <label class="btn secondary file-btn">Profilbild wählen<input type="file" accept="image/*" data-action="photo" hidden></label>
+          ${m.photo ? `<button class="btn secondary" data-action="photo-remove">Bild entfernen</button>` : ""}
+          <form id="rename">
+            <label>Dein Name</label>
+            <input name="name" value="${esc(memberName(uid))}" maxlength="20">
+            <button class="btn secondary">Name speichern</button>
+          </form>
+          <p class="muted">EP gibt es nur für Haushaltsaufgaben: pro Aufgabe einmal pro halbem Intervall, höchstens ${XP_DAILY_CAP} EP am Tag.</p>` : ""}
+      </div>
+    </div>`;
+}
+
+// Profilbild verkleinern (160 × 160 Pixel) und direkt in der Datenbank speichern
+async function savePhoto(file) {
+  if (!file) return;
+  const img = await createImageBitmap(file);
+  const size = 160;
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = size;
+  const side = Math.min(img.width, img.height); // quadratischer Ausschnitt aus der Mitte
+  canvas.getContext("2d").drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, size, size);
+  const photo = canvas.toDataURL("image/jpeg", 0.8);
+  await setDoc(doc(db, "members", state.user.uid), { photo }, { merge: true });
+  showToast("Profilbild gespeichert");
+}
+
+async function toggleStress(on) {
+  const uid = state.user.uid;
+  const phases = [...(state.members[uid]?.stress || [])];
+  if (on) phases.push({ from: todayKey(), to: null });
+  else { const p = phases.find((x) => !x.to); if (p) p.to = todayKey(); }
+  await setDoc(doc(db, "members", uid), { stress: phases }, { merge: true });
+}
+
+// ----- Testdaten zurücksetzen -----
+
+// Zwei Schritte: erst fragen, dann genau sagen, was passiert, und bestätigen lassen
+function resetSheet() {
+  const step = state.sheet.step || 1;
+  if (step === 1) {
+    return `
+      <div class="sheet-bg" data-action="close">
+        <div class="sheet">
+          ${sheetTop("Datenbank zurücksetzen")}
+          <p><b>Möchtest du die Datenbank wirklich zurücksetzen?</b></p>
+          <button class="btn danger" data-action="reset-step2">Ja</button>
+          <button class="btn secondary" data-action="close">Nein</button>
+        </div>
+      </div>`;
+  }
+  return `
+    <div class="sheet-bg" data-action="close">
+      <form id="reset" class="sheet">
+        ${sheetTop("Bist du sicher?")}
+        <p>Wenn du auf <b>Bestätigen</b> tippst, werden alle Einträge gelöscht (Verlauf, Punkte, Energie, EP, Statistik, Putzslot dieser Woche) und alle Aufgaben auf den Standard-Aufgabenkatalog zurückgesetzt. Eigene Aufgaben und geänderte Zeiten gehen dabei verloren. Das lässt sich nicht rückgängig machen.</p>
+        <label class="check-label"><input type="checkbox" name="todos"> Auch meine eigenen Todos aus „Meins“ löschen</label>
+        <p class="muted">Eure Namen und Profilbilder bleiben. ${partnerUid() ? `Die privaten Todos von ${esc(memberName(partnerUid()))} bleiben, die kann nur die Person selbst löschen.` : ""}</p>
+        <button class="btn danger">Bestätigen</button>
+        <button type="button" class="btn secondary" data-action="close">Abbrechen</button>
+      </form>
+    </div>`;
+}
+
+// Viele Dokumente in Portionen löschen oder ändern (eine Portion darf höchstens 500 Schritte haben)
+async function inChunks(items, fn) {
+  for (let i = 0; i < items.length; i += 400) {
+    const batch = writeBatch(db);
+    items.slice(i, i + 400).forEach((x) => fn(batch, x));
+    await batch.commit();
+  }
+}
+
+async function resetData(form) {
+  const f = new FormData(form);
+  closeSheet();
+  showToast("Wird zurückgesetzt …");
+  const uid = state.user.uid;
+  const removeAll = async (...path) => {
+    const snap = await getDocs(collection(db, ...path));
+    await inChunks(snap.docs, (b, d) => b.delete(d.ref));
+  };
+  await removeAll("completions");
+  await removeAll("energyLog");
+  await removeAll("stats");
+  await removeAll("users", uid, "log");
+  if (f.get("todos")) await removeAll("users", uid, "todos");
+  await inChunks(Object.keys(state.members), (b, u) => b.update(doc(db, "members", u), { xp: 0, energy: {}, stress: [] }));
+  // Aufgaben: zurück auf den Standard-Katalog, alles startet „frisch“
+  const now = Date.now();
+  await removeAll("tasks");
+  await inChunks(CATALOG, (b, t) => b.set(doc(collection(db, "tasks")), catalogTask(t, now)));
+  await updateDoc(doc(db, "settings", "main"), { slotWeek: null, strictness: {}, routines: ROUTINES });
+  state.lastAction = null;
+  showToast("Zurückgesetzt");
+}
+
+// ----- KI-Sortierung -----
+
+// Unsortierte Todos an die KI-Funktion schicken (nur Titel und Rubrik-Liste)
+async function aiSort() {
+  const inbox = state.todos.filter((t) => !t.done && (t.inbox || !t.category));
+  if (!inbox.length || state.aiBusy) return;
+  state.aiBusy = true;
+  render();
+  try {
+    const token = await state.user.getIdToken();
+    const res = await fetch(AI_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        todos: inbox.slice(0, 30).map((t) => ({ id: t.id, title: t.title })),
+        categories: allCategories(),
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `Fehler ${res.status}`);
+    state.sheet = { type: "ai", suggestions: data.suggestions || [] };
+  } catch (err) {
+    showToast(`KI-Sortierung ging nicht: ${err.message}`);
+  } finally {
+    state.aiBusy = false;
+    render();
+  }
+}
+
+// Vorschläge der KI anzeigen: du entscheidest, was übernommen wird
+function aiSheet() {
+  const list = state.sheet.suggestions;
+  const cats = allCategories();
+  const rows = list.map((sug) => {
+    const t = state.todos.find((x) => x.id === sug.id);
+    if (!t) return "";
+    const options = [...new Set([...cats, sug.category])];
+    return `
+      <div class="ai-row">
+        <label class="check-label"><input type="checkbox" name="use-${sug.id}" checked> <b>${esc(t.title)}</b></label>
+        <div class="row">
+          <select name="cat-${sug.id}">${options.map((c) => `<option ${c === sug.category ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>
+          <input name="min-${sug.id}" type="number" inputmode="numeric" min="1" value="${sug.minutes}" aria-label="Minuten">
+          <select name="eff-${sug.id}">${Object.entries(EFFORT).map(([k, v]) => `<option value="${k}" ${Number(k) === sug.effort ? "selected" : ""}>${v}</option>`).join("")}</select>
+        </div>
+        ${cats.includes(sug.category) ? "" : `<div class="muted">Neue Rubrik vorgeschlagen</div>`}
+      </div>`;
+  }).join("");
+  return `
+    <div class="sheet-bg" data-action="close">
+      <form id="ai" class="sheet">
+        ${sheetTop("✨ Vorschläge der KI")}
+        <p class="muted">Rubrik, Minuten, Anstrengung. Häkchen weg = bleibt unsortiert.</p>
+        ${rows || `<div class="card empty">Keine Vorschläge bekommen.</div>`}
+        <button class="btn">Übernehmen</button>
+        <button type="button" class="btn secondary" data-action="close">Abbrechen</button>
+      </form>
+    </div>`;
+}
+
+async function applyAi(form) {
+  const f = new FormData(form);
+  const list = state.sheet.suggestions;
+  closeSheet();
+  const batch = writeBatch(db);
+  let n = 0;
+  for (const sug of list) {
+    if (!f.get(`use-${sug.id}`) || !state.todos.find((t) => t.id === sug.id)) continue;
+    batch.update(doc(db, "users", state.user.uid, "todos", sug.id), {
+      category: f.get(`cat-${sug.id}`), inbox: false,
+      minutes: Number(f.get(`min-${sug.id}`)) || null, effort: Number(f.get(`eff-${sug.id}`)) || null,
+    });
+    n++;
+  }
+  await batch.commit();
+  showToast(`${n} Todos einsortiert`);
 }
 
 function navView() {
@@ -1311,7 +1858,18 @@ document.addEventListener("click", (e) => {
   if (a === "slot-edit") { state.sheet = { type: "slot" }; render(); }
   if (a === "slot-start") startSlot();
   if (a === "slot-pause") pauseSlot();
-  if (a === "slot-end") endSlot();
+  if (a === "slot-end") { state.sheet = { type: "slotEnd" }; render(); }
+  if (a === "slot-finish") finishSlot();
+  if (a === "slot-reset") resetSlot();
+  if (a === "slot-toggle") { state.slotOpen = !state.slotOpen; render(); }
+  if (a === "profile") { state.sheet = { type: "profile", uid: el.dataset.uid }; render(); }
+  if (a === "photo-remove") setDoc(doc(db, "members", state.user.uid), { photo: null }, { merge: true });
+  if (a === "reset-open") { state.sheet = { type: "reset", step: 1 }; render(); }
+  if (a === "reset-step2") { state.sheet = { type: "reset", step: 2 }; render(); }
+  if (a === "ai-sort") aiSort();
+  if (a === "stats-period") { state.statsPeriod = el.dataset.period; state.statsOffset = 0; render(); }
+  if (a === "stats-prev") { state.statsOffset--; render(); }
+  if (a === "stats-next" && state.statsOffset < 0) { state.statsOffset++; render(); }
   if (a === "slot-mode") setDoc(doc(db, "settings", "main"), { slotMode: el.dataset.mode }, { merge: true });
   if (a === "slot-edit-picks") { state.slotEditing = !state.slotEditing; render(); }
   if (a === "slot-pick") toggleSlotPick(el.dataset.id);
@@ -1339,6 +1897,17 @@ document.addEventListener("change", (e) => {
   if (a === "robot") setDoc(doc(db, "settings", "main"), { robot: e.target.checked }, { merge: true });
   if (a === "theme") { localStorage.setItem("theme", e.target.value); applyTheme(); }
   if (a === "strictness") setStrictness(e.target.dataset.area, e.target.value);
+  if (a === "ai") setDoc(doc(db, "settings", "main"), { ai: e.target.checked }, { merge: true });
+  if (a === "stress") toggleStress(e.target.checked);
+  if (a === "photo") savePhoto(e.target.files[0]).catch(() => showToast("Bild konnte nicht gelesen werden"));
+  if (a === "jump-day" && e.target.value) {
+    // Woche mit diesem Tag anzeigen und hinscrollen
+    const ms = keyToMs(e.target.value);
+    state.statsPeriod = "woche";
+    state.statsOffset = Math.round((startOfWeek(ms) - startOfWeek()) / (7 * DAY));
+    state.scrollToDay = e.target.value;
+    render();
+  }
 });
 
 // Energie-Vorschau sofort anpassen, wenn Dauer oder Anstrengung geändert werden
@@ -1382,6 +1951,8 @@ document.addEventListener("submit", async (e) => {
   if (form.id === "task") saveTask(form);
   if (form.id === "todo") saveTodo(form);
   if (form.id === "slot") saveSlot(form);
+  if (form.id === "reset") resetData(form);
+  if (form.id === "ai") applyAi(form);
   if (form.id === "dump") { await dumpThoughts(new FormData(form).get("text")); form.reset(); }
 });
 

@@ -15,6 +15,8 @@
   --points: #1f9d55;  /* 🍃 Punkte: kräftiges Grün (anders als das Grün der Balken) */
   --energy: #8b5cf6;  /* 🔋 Energie: Lila */
   --energy-soft: #ede7fe;
+  --energy-light: #c4b5fd; /* Energie für eigene Todos (Meins) in Diagrammen */
+  --person-b: #b07d5a;     /* Farbe der zweiten Person */
   --danger-bg: #f2e1d6;
   --danger: #9a4b23;
   --radius: 16px;
@@ -25,7 +27,7 @@
   --bg: #1c1b19; --card: #2a2825; --field: #33302c; --nav: rgba(34,33,31,.95);
   --text: #ece8e1; --muted: #a29c92; --line: #3d3a35;
   --fresh: #6f9c8a; --soon: #d39550; --due: #c97240; --accent: #4e8b75;
-  --points: #3ccb74; --energy: #a78bfa; --energy-soft: #3a3150;
+  --points: #3ccb74; --energy: #a78bfa; --energy-soft: #3a3150; --energy-light: #6d5aa8; --person-b: #c08a63;
   --danger-bg: #4a3025; --danger: #f0a77f;
 }
 @media (prefers-color-scheme: dark) {
@@ -33,7 +35,7 @@
     --bg: #1c1b19; --card: #2a2825; --field: #33302c; --nav: rgba(34,33,31,.95);
     --text: #ece8e1; --muted: #a29c92; --line: #3d3a35;
     --fresh: #6f9c8a; --soon: #d39550; --due: #c97240; --accent: #4e8b75;
-    --points: #3ccb74; --energy: #a78bfa; --energy-soft: #3a3150;
+    --points: #3ccb74; --energy: #a78bfa; --energy-soft: #3a3150; --energy-light: #6d5aa8; --person-b: #c08a63;
     --danger-bg: #4a3025; --danger: #f0a77f;
   }
 }
@@ -254,3 +256,47 @@ nav button.active { color: var(--accent); font-weight: 600; }
 .pick .box { width: 26px; height: 26px; flex: none; border-radius: 8px; border: 2px solid var(--line); display: grid; place-items: center; color: #fff; font-weight: 700; }
 .pick.selected { background: var(--energy-soft); border-color: var(--energy); }
 .pick.selected .box { background: var(--energy); border-color: var(--energy); }
+
+/* Profilbild und Profil */
+img.avatar { object-fit: cover; display: block; }
+.avatar { cursor: pointer; }
+.avatar.big { width: 72px; height: 72px; font-size: 30px; cursor: default; }
+.profile-head { display: flex; align-items: center; gap: 16px; margin: 16px 0 12px; }
+.profile-name { font-size: 22px; font-weight: 700; }
+.level { color: var(--soon); font-weight: 700; margin-top: 2px; }
+.xp-bar { background: var(--line); }
+.xp-bar > div { background: var(--soon); }
+.stat-row { display: flex; justify-content: space-around; text-align: center; margin-top: 14px; }
+.stat-row b { display: block; font-size: 22px; }
+.stat-row span { font-size: 13px; color: var(--muted); }
+.file-btn { display: block; text-align: center; }
+
+/* Statistik im Verlauf */
+.period-nav { display: flex; justify-content: space-between; align-items: center; margin: 4px 0 10px; }
+.period-nav .link { font-size: 18px; padding: 6px 12px; }
+.period-nav .link:disabled { opacity: .3; }
+.stats-table { width: 100%; border-collapse: collapse; font-size: 15px; margin-bottom: 8px; }
+.stats-table th { text-align: left; font-weight: 500; color: var(--muted); padding: 6px 0; }
+.stats-table td { text-align: right; padding: 6px 0; font-weight: 600; }
+.stats-table tr + tr { border-top: 1px solid var(--line); }
+.stats-table .who { text-align: right; }
+.stats-table .who .avatar { width: 26px; height: 26px; font-size: 13px; display: inline-grid; vertical-align: middle; margin-right: 4px; }
+.stats-table .who img.avatar { display: inline-block; }
+.chart-title { font-weight: 700; margin-bottom: 6px; }
+.chart { width: 100%; height: auto; display: block; }
+.chart text { font-size: 10px; fill: var(--muted); }
+.chart .axis { stroke: var(--line); }
+.legend { display: flex; gap: 14px; font-size: 13px; color: var(--muted); margin-top: 6px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+.jump { margin: 8px 0; }
+.jump input { width: auto; padding: 6px 10px; min-height: 0; }
+
+/* Meins: KI-Knopf, Putzslot-Kachel, Admin */
+.group-head h2 { margin-bottom: 10px; }
+.ai-btn { background: var(--energy); }
+.ai-row { padding: 12px 0; border-top: 1px solid var(--line); }
+.ai-row .row { margin-top: 8px; }
+.tappable { cursor: pointer; }
+.muted.small { font-size: 13px; }
+.small-note { margin: 4px 0 12px; font-size: 13px; }
+.admin { border: 1px solid var(--danger-bg); }

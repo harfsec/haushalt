@@ -1,15 +1,16 @@
 // =====================================================================
-// Haushalts-App – Version 1
-// Räume mit Balken, Abhaken mit einem Tap, „wer zuletzt, wann“,
-// Wochenbilanz in Punkten, eigene Aufgaben, Roboter-Schalter.
+// Haushalts-App – Version 2
+// Heute, Haushalt (Räume und Routinen), Meins (private Todos mit
+// Dumpliste), Verlauf, Einstellungen. Punkte 🍃 für die Fairness im
+// Haushalt, Energie 🔋 für einen selbst, flexibler Putzslot mit Timer.
 //
 // Aufbau dieser Datei:
-//   1. Firebase starten
-//   2. Hilfsfunktionen (Punkte, Fälligkeit, Texte)
+//   1. Firebase starten und Grundwerte
+//   2. Hilfsfunktionen (Fälligkeit, Punkte, Energie, Datum, Texte)
 //   3. Daten live aus der Datenbank laden
-//   4. Aktionen (Abhaken, Rückgängig, Bearbeiten …)
-//   5. Bildschirme zeichnen (Login, Heute, Räume, Verlauf, Einstellungen)
-//   6. Klicks verarbeiten
+//   4. Aktionen (Abhaken, Rückgängig, Speichern …)
+//   5. Bildschirme zeichnen
+//   6. Klicks und Formulare verarbeiten
 // =====================================================================
 
 import {
@@ -19,10 +20,10 @@ import {
   addDoc, setDoc, updateDoc, deleteDoc, writeBatch, runTransaction,
 } from "./vendor/firebase.js";
 import { firebaseConfig } from "./firebase-config.js";
-import { CATALOG } from "./catalog.js";
+import { CATALOG, ROUTINES, OUTSIDE, NEW_IN_V2 } from "./catalog.js";
 
 // ---------------------------------------------------------------------
-// 1. Firebase starten
+// 1. Firebase starten und Grundwerte
 // ---------------------------------------------------------------------
 const fb = initializeApp(firebaseConfig);
 const auth = getAuth(fb);
@@ -30,17 +31,59 @@ setPersistence(auth, browserLocalPersistence); // angemeldet bleiben
 // Lokaler Zwischenspeicher: Die App zeigt Daten auch ohne Netz sofort an.
 const db = initializeFirestore(fb, { localCache: persistentLocalCache() });
 
+const DAY = 24 * 60 * 60 * 1000;
+
+// Anspruch pro Raum: verändert alle Intervalle im Raum auf einmal
+const STRICTNESS = {
+  locker: { label: "locker", factor: 1.5 },
+  normal: { label: "normal", factor: 1 },
+  streng: { label: "streng", factor: 0.7 },
+};
+
+// Anstrengung einer Aufgabe und Energie pro angefangene 10 Minuten
+const EFFORT = { 1: "leicht", 2: "mittel", 3: "schwer" };
+const ENERGY_PER_10_MIN = { 1: 2, 2: 4, 3: 6 };
+
+// Morgenfrage „Wie voll ist dein Akku heute?“ (100 = voller Akku)
+const LEVELS = [
+  { value: 50, label: "Wenig" },
+  { value: 75, label: "Normal" },
+  { value: 100, label: "Voll" },
+];
+const DEFAULT_LEVEL = 75; // solange die Frage noch nicht beantwortet ist
+
+// Vorgeschlagene Rubriken für eigene Todos (eigene kommen beim Eintippen dazu)
+const CATEGORIES = [
+  "Einkauf", "Papierkram und Behörden", "Arbeit", "Auto", "Gesundheit",
+  "Anrufe und Nachrichten", "Projekte", "Haushalt extra", "Irgendwann und Ideen",
+];
+
+// Wiederholung für eigene Todos (in Tagen)
+const REPEATS = [[0, "nicht wiederholen"], [1, "täglich"], [7, "wöchentlich"], [14, "alle 2 Wochen"],
+  [30, "monatlich"], [90, "alle 3 Monate"], [182, "halbjährlich"], [365, "jährlich"]];
+
+const WEEKDAYS = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"];
+const DEFAULT_SLOT = { weekday: 5, time: "10:00", minutes: 120 }; // Samstag 10 Uhr, 2 Stunden
+
 // Alles, was die App gerade weiß, steht in diesem einen Objekt.
 const state = {
   user: null,          // angemeldete Person (Firebase)
-  members: {},         // uid -> { name, email }
-  tasks: [],           // alle Aufgaben
-  completions: [],     // erledigte Aufgaben der letzten 30 Tage
+  members: {},         // uid -> { name, email, energy: { "2026-12-18": 75 } }
+  tasks: [],           // alle Haushaltsaufgaben
+  tasksLoaded: false,
+  completions: [],     // erledigte Haushaltsaufgaben der letzten 30 Tage (beide sehen sie)
+  energyLog: [],       // verbrauchte Energie durch private Todos (ohne Titel, beide sehen sie)
+  todos: [],           // eigene Todos (nur für mich lesbar)
+  privateLog: [],      // eigene erledigte Todos der letzten 30 Tage (nur für mich lesbar)
   settings: { robot: true },
-  tab: "heute",        // heute | raeume | verlauf | einstellungen
-  openRooms: new Set(),// aufgeklappte Räume
-  editing: null,       // Aufgabe im Bearbeiten-Fenster (oder null)
-  lastAction: null,    // für „Rückgängig“
+  settingsLoaded: false,
+  tab: "heute",        // heute | haushalt | meins | verlauf | einstellungen
+  haushaltView: "raeume", // raeume | routinen
+  historyFilter: "alle",  // alle | <uid>
+  openAreas: new Set(),   // aufgeklappte Räume und Routinen
+  showWeek: false,        // Wochenansicht der Energie aufgeklappt?
+  sheet: null,            // offenes Fenster: { type: "task" | "todo" | "slot", data }
+  lastAction: null,       // für „Rückgängig“
   authError: "",
 };
 
@@ -49,18 +92,36 @@ let unsubscribers = []; // Live-Verbindungen, die beim Abmelden beendet werden
 // ---------------------------------------------------------------------
 // 2. Hilfsfunktionen
 // ---------------------------------------------------------------------
-const DAY = 24 * 60 * 60 * 1000;
 
-// Punkte-Regel: 1 Punkt + 1 Punkt je angefangene 10 Minuten.
-// Es zählt immer die aktuell eingestellte Dauer der Aufgabe.
+// Punkte-Regel (Fairness): 1 Punkt + 1 Punkt je angefangene 10 Minuten.
 function points(minutes) {
   return 1 + Math.ceil((Number(minutes) || 0) / 10);
 }
 
-// Welches Intervall gilt gerade? Mit Roboter ggf. das längere.
+// Anstrengung: eingestellt, sonst automatisch (bis 5 Minuten leicht, sonst mittel)
+function effortOf(item) {
+  if (item.effort) return Number(item.effort);
+  return (Number(item.minutes) || 10) <= 5 ? 1 : 2;
+}
+
+// Energie-Regel: je angefangene 10 Minuten 2 (leicht), 4 (mittel) oder 6 (schwer).
+// Wer aus Erfahrung einen besseren Wert kennt, trägt ihn direkt ein („energy“).
+function energyOf(item) {
+  if (Number(item.energy) > 0) return Number(item.energy);
+  const blocks = Math.max(1, Math.ceil((Number(item.minutes) || 10) / 10));
+  return blocks * ENERGY_PER_10_MIN[effortOf(item)];
+}
+
+function routines() {
+  return state.settings.routines || ROUTINES;
+}
+const isRoutine = (area) => routines().includes(area);
+
+// Welches Intervall gilt gerade? Mit Roboter ggf. das längere, dazu der Anspruch des Raums.
 function intervalDays(task) {
-  if (state.settings.robot && task.robotDays) return task.robotDays;
-  return task.days;
+  const base = state.settings.robot && task.robotDays ? task.robotDays : task.days;
+  const level = state.settings.strictness?.[task.room] || "normal";
+  return Math.max(0.5, base * STRICTNESS[level].factor);
 }
 
 // Wie „voll“ ist eine Aufgabe? 1 = gerade erledigt, 0 = genau jetzt fällig, < 0 = überfällig.
@@ -76,6 +137,19 @@ function status(f) {
   return "fresh";               // frisch
 }
 const STATUS_TEXT = { fresh: "frisch", soon: "bald fällig", due: "dran" };
+
+// Balken eines Raums: gewichteter Durchschnitt.
+// Häufige Aufgaben zählen mehr als seltene (Gewicht = 1 / Intervall),
+// damit z. B. „Backofen alle 90 Tage“ den Balken nicht künstlich voll hält.
+function areaFill(tasks) {
+  let sum = 0, weights = 0;
+  for (const t of tasks) {
+    const w = 1 / intervalDays(t);
+    sum += w * Math.max(0, Math.min(1, freshness(t)));
+    weights += w;
+  }
+  return weights ? sum / weights : 1;
+}
 
 // Aufgaben, die gerade angezeigt werden (Roboter-Aufgaben nur mit Roboter)
 function visibleTasks() {
@@ -105,23 +179,123 @@ function startOfDay(ms) {
   return d.getTime();
 }
 
-// Montag 0:00 dieser Woche
-function startOfWeek() {
-  const d = new Date();
+// Montag 0:00 der Woche, in der „ms“ liegt
+function startOfWeek(ms = Date.now()) {
+  const d = new Date(ms);
   const weekday = (d.getDay() + 6) % 7; // Montag = 0
-  return startOfDay(d.getTime() - weekday * DAY);
+  d.setDate(d.getDate() - weekday);
+  return startOfDay(d.getTime());
 }
+
+// Datum als Text „2026-12-18“ (so speichern wir Tage)
+function dayKey(ms) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+function keyToMs(key) {
+  const [y, m, d] = key.split("-").map(Number);
+  return new Date(y, m - 1, d).getTime();
+}
+const todayKey = () => dayKey(Date.now());
+
+function timeText(ms) {
+  return new Date(ms).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+}
+function dateText(ms, opts = { weekday: "short", day: "numeric", month: "numeric" }) {
+  return new Date(ms).toLocaleDateString("de-DE", opts);
+}
+function durationText(min) {
+  min = Math.round(min);
+  if (min < 60) return `${min} min`;
+  const h = Math.floor(min / 60), m = min % 60;
+  return m ? `${h} h ${m} min` : `${h} h`;
+}
+
+// Fälligkeit eines Todos: „heute“, „morgen“, „überfällig seit 2 Tagen“, „Fr., 20.12.“
+function dueText(todo) {
+  if (!todo.dueDate) return "";
+  const diff = Math.round((keyToMs(todo.dueDate) - startOfDay(Date.now())) / DAY);
+  let text;
+  if (diff === 0) text = "heute";
+  else if (diff === 1) text = "morgen";
+  else if (diff === -1) text = "seit gestern fällig";
+  else if (diff < 0) text = `seit ${-diff} Tagen fällig`;
+  else text = dateText(keyToMs(todo.dueDate));
+  return todo.dueTime ? `${text}, ${todo.dueTime}` : text;
+}
+const isDueToday = (todo) => !todo.done && todo.dueDate && todo.dueDate <= todayKey();
 
 const round1 = (x) => Math.round(x * 10) / 10;
 
 function memberName(uid) {
   return state.members[uid]?.name || "?";
 }
+function partnerUid() {
+  return Object.keys(state.members).find((uid) => uid !== state.user?.uid);
+}
 
 // Text sicher ins HTML schreiben (verhindert kaputte Anzeige bei Sonderzeichen)
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+// ----- Energie -----
+
+// Wie viel Energie hat jemand an einem Tag (Antwort auf die Morgenfrage)?
+function energyBudget(uid, key = todayKey()) {
+  return state.members[uid]?.energy?.[key] ?? null;
+}
+
+// Wie viel Energie hat jemand zwischen „from“ und „to“ verbraucht?
+// Zählt Haushaltsaufgaben und private Todos (die nur als Zahl ohne Titel).
+function energySpent(uid, from, to) {
+  const inRange = (x) => x.by === uid && x.at >= from && x.at < to;
+  const household = state.completions.filter(inRange)
+    .reduce((s, c) => s + (c.energy ?? energyOf(c)), 0);
+  const own = state.energyLog.filter(inRange).reduce((s, e) => s + e.energy, 0);
+  return household + own;
+}
+const spentToday = (uid) => energySpent(uid, startOfDay(Date.now()), startOfDay(Date.now()) + DAY);
+
+// ----- Putzslot -----
+
+// Wann ist der Putzslot in dieser Woche? (Standardtermin oder für diese Woche verschoben)
+function slotThisWeek() {
+  const slot = { ...DEFAULT_SLOT, ...(state.settings.slot || {}) };
+  const weekKey = dayKey(startOfWeek());
+  const override = state.settings.slotOverrides?.[weekKey];
+  let at;
+  if (override) at = override;
+  else {
+    const [h, m] = slot.time.split(":").map(Number);
+    const d = new Date(startOfWeek());
+    d.setDate(d.getDate() + Number(slot.weekday));
+    d.setHours(h, m, 0, 0);
+    at = d.getTime();
+  }
+  return { at, minutes: slot.minutes, moved: !!override, weekKey };
+}
+
+// Läuft der Putzslot gerade? Dann Startzeit und Restminuten.
+function slotRunning() {
+  const run = state.settings.slotRun;
+  if (!run) return null;
+  const left = run.startedAt + run.minutes * 60000 - Date.now();
+  return left > 0 ? { ...run, leftMin: Math.ceil(left / 60000) } : null;
+}
+
+// Aufgaben-Vorschläge für den Putzslot: die fälligsten zuerst, bis die Zeit voll ist
+function slotSuggestions(minutesLeft) {
+  const due = visibleTasks()
+    .filter((t) => status(freshness(t)) !== "fresh")
+    .sort((a, b) => freshness(a) - freshness(b));
+  const picked = [];
+  let used = 0;
+  for (const t of due) {
+    if (used + t.minutes <= minutesLeft) { picked.push(t); used += t.minutes; }
+  }
+  return picked;
 }
 
 // ---------------------------------------------------------------------
@@ -131,9 +305,11 @@ onAuthStateChanged(auth, (user) => {
   unsubscribers.forEach((u) => u());
   unsubscribers = [];
   state.user = user;
+  state.tasksLoaded = state.settingsLoaded = false;
   if (!user) return render();
+  const since = Date.now() - 30 * DAY;
 
-  // Personen
+  // Personen (Name, Energie pro Tag)
   unsubscribers.push(onSnapshot(collection(db, "members"), (snap) => {
     state.members = {};
     snap.forEach((d) => (state.members[d.id] = d.data()));
@@ -143,24 +319,44 @@ onAuthStateChanged(auth, (user) => {
   // Einstellungen (beim allerersten Start: Katalog anlegen)
   unsubscribers.push(onSnapshot(doc(db, "settings", "main"), (snap) => {
     if (!snap.exists()) seedCatalog();
-    else state.settings = snap.data();
+    else { state.settings = snap.data(); state.settingsLoaded = true; migrateToV2(); }
     render();
   }, showDbError));
 
-  // Aufgaben
+  // Haushaltsaufgaben
   unsubscribers.push(onSnapshot(collection(db, "tasks"), (snap) => {
     state.tasks = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    state.tasksLoaded = true;
+    migrateToV2();
     render();
   }, showDbError));
 
-  // Erledigte Aufgaben der letzten 30 Tage (für Wochenbilanz und Verlauf)
-  const since = Date.now() - 30 * DAY;
+  // Erledigte Haushaltsaufgaben der letzten 30 Tage (Wochenbilanz, Energie, Verlauf)
   unsubscribers.push(onSnapshot(
     query(collection(db, "completions"), where("at", ">=", since)),
     (snap) => {
-      state.completions = snap.docs
-        .map((d) => ({ id: d.id, ...d.data() }))
-        .sort((a, b) => b.at - a.at);
+      state.completions = snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => b.at - a.at);
+      render();
+    }, showDbError));
+
+  // Energie aus privaten Todos (nur Zahlen, keine Titel)
+  unsubscribers.push(onSnapshot(
+    query(collection(db, "energyLog"), where("at", ">=", since)),
+    (snap) => {
+      state.energyLog = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      render();
+    }, showDbError));
+
+  // Meine privaten Todos – liegen unter users/<meine id>/ und sind nur für mich lesbar
+  unsubscribers.push(onSnapshot(collection(db, "users", user.uid, "todos"), (snap) => {
+    state.todos = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    render();
+  }, showDbError));
+
+  unsubscribers.push(onSnapshot(
+    query(collection(db, "users", user.uid, "log"), where("at", ">=", since)),
+    (snap) => {
+      state.privateLog = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       render();
     }, showDbError));
 });
@@ -173,6 +369,15 @@ function showDbError(err) {
      <button class="btn secondary" data-action="logout">Abmelden</button></div>`;
 }
 
+// Eine Katalog-Aufgabe so, wie sie in der Datenbank steht
+function catalogTask(t, now) {
+  return {
+    room: t.room, name: t.name, days: t.days, robotDays: t.robotDays || null,
+    minutes: t.minutes, robotTask: !!t.robotTask, effort: t.effort || null,
+    lastDoneAt: now, lastDoneBy: null,
+  };
+}
+
 // Katalog einmalig in die Datenbank schreiben.
 // Die Transaktion sorgt dafür, dass das auch dann nur einmal passiert,
 // wenn beide gleichzeitig die App zum ersten Mal öffnen.
@@ -181,15 +386,42 @@ async function seedCatalog() {
     const ref = doc(db, "settings", "main");
     const snap = await tx.get(ref);
     if (snap.exists()) return;
-    tx.set(ref, { robot: true });
+    tx.set(ref, { robot: true, version: 2, slot: DEFAULT_SLOT });
     const now = Date.now(); // alles startet „frisch“, damit es am ersten Tag nicht überall rot ist
-    for (const t of CATALOG) {
-      tx.set(doc(collection(db, "tasks")), {
-        room: t.room, name: t.name, days: t.days, robotDays: t.robotDays || null,
-        minutes: t.minutes, robotTask: !!t.robotTask, lastDoneAt: now, lastDoneBy: null,
-      });
-    }
+    for (const t of CATALOG) tx.set(doc(collection(db, "tasks")), catalogTask(t, now));
   });
+}
+
+// Einmaliger Umbau bestehender Daten auf Version 2:
+// neue Räume (Büro, Extrazimmer, Garage) ergänzen, schwere Aufgaben markieren, Putzslot anlegen.
+// Es geht nichts verloren, nur Neues kommt dazu.
+let migrating = false;
+async function migrateToV2() {
+  if (migrating || !state.settingsLoaded || !state.tasksLoaded) return;
+  if ((state.settings.version || 1) >= 2) return;
+  migrating = true;
+  try {
+    await runTransaction(db, async (tx) => {
+      const ref = doc(db, "settings", "main");
+      const snap = await tx.get(ref);
+      if ((snap.data()?.version || 1) >= 2) return; // der/die andere war schneller
+      const now = Date.now();
+      const existingRooms = new Set(state.tasks.map((t) => t.room));
+      for (const t of CATALOG) {
+        if (NEW_IN_V2.includes(t.room) && !existingRooms.has(t.room)) {
+          tx.set(doc(collection(db, "tasks")), catalogTask(t, now));
+        }
+      }
+      // Anstrengung „schwer“ aus dem Katalog übernehmen, falls die Aufgabe noch so heißt
+      for (const task of state.tasks) {
+        const c = CATALOG.find((x) => x.room === task.room && x.name === task.name && x.effort);
+        if (c && !task.effort) tx.update(doc(db, "tasks", task.id), { effort: c.effort });
+      }
+      tx.set(ref, { version: 2, slot: snap.data()?.slot || DEFAULT_SLOT }, { merge: true });
+    });
+  } finally {
+    migrating = false;
+  }
 }
 
 // ---------------------------------------------------------------------
@@ -199,25 +431,57 @@ async function completeTask(taskId) {
   const task = state.tasks.find((t) => t.id === taskId);
   if (!task) return;
   const now = Date.now();
+  const energy = energyOf(task);
   const ref = await addDoc(collection(db, "completions"), {
     taskId, taskName: task.name, room: task.room,
     by: state.user.uid, at: now,
-    minutes: task.minutes, points: points(task.minutes),
+    minutes: task.minutes, points: points(task.minutes), energy,
   });
-  // Alten Stand merken, damit „Rückgängig“ ihn wiederherstellen kann
-  state.lastAction = { completionId: ref.id, taskId, prevAt: task.lastDoneAt, prevBy: task.lastDoneBy };
+  const prev = { lastDoneAt: task.lastDoneAt, lastDoneBy: task.lastDoneBy };
+  state.lastAction = async () => {
+    const batch = writeBatch(db);
+    batch.delete(ref);
+    batch.update(doc(db, "tasks", taskId), prev);
+    await batch.commit();
+  };
   await updateDoc(doc(db, "tasks", taskId), { lastDoneAt: now, lastDoneBy: state.user.uid });
-  showToast(`${task.name} erledigt · +${points(task.minutes)}`, "Rückgängig", undoLast);
+  showToast(`${task.name} erledigt · 🍃 +${points(task.minutes)} · 🔋 ${energy}`, "Rückgängig", undoLast);
+}
+
+// Eigenes Todo abhaken. Wiederkehrende Todos springen auf den nächsten Termin.
+async function completeTodo(todoId) {
+  const todo = state.todos.find((t) => t.id === todoId);
+  if (!todo) return;
+  const uid = state.user.uid;
+  const now = Date.now();
+  const energy = energyOf(todo);
+  const batch = writeBatch(db);
+  const logRef = doc(collection(db, "users", uid, "log"));
+  const energyRef = doc(collection(db, "energyLog"));
+  const todoRef = doc(db, "users", uid, "todos", todoId);
+  batch.set(logRef, { title: todo.title, category: todo.category || null, at: now, minutes: todo.minutes || null, energy });
+  batch.set(energyRef, { by: uid, at: now, energy }); // für die gemeinsame Energie-Anzeige, ohne Titel
+  const prev = { done: !!todo.done, doneAt: todo.doneAt || null, dueDate: todo.dueDate || null };
+  if (todo.repeatDays) {
+    batch.update(todoRef, { dueDate: dayKey(now + todo.repeatDays * DAY) });
+  } else {
+    batch.update(todoRef, { done: true, doneAt: now });
+  }
+  await batch.commit();
+  state.lastAction = async () => {
+    const b = writeBatch(db);
+    b.delete(logRef);
+    b.delete(energyRef);
+    b.update(todoRef, prev);
+    await b.commit();
+  };
+  showToast(`${todo.title} erledigt · 🔋 ${energy}`, "Rückgängig", undoLast);
 }
 
 async function undoLast() {
-  const a = state.lastAction;
-  if (!a) return;
+  const undo = state.lastAction;
   state.lastAction = null;
-  const batch = writeBatch(db);
-  batch.delete(doc(db, "completions", a.completionId));
-  batch.update(doc(db, "tasks", a.taskId), { lastDoneAt: a.prevAt, lastDoneBy: a.prevBy });
-  await batch.commit();
+  if (undo) await undo();
 }
 
 async function saveTask(form) {
@@ -231,24 +495,116 @@ async function saveTask(form) {
     minutes: Math.max(1, Number(f.get("minutes"))),
     days: Math.max(1, Math.round(Number(f.get("every")) * unit)),
     robotDays: robotVal ? Math.max(1, Math.round(Number(robotVal) * unit)) : null,
+    effort: Number(f.get("effort")) || null,
+    energy: Number(f.get("energy")) || null,
   };
-  if (!data.name || !data.room) return alert("Bitte Name und Raum angeben.");
+  if (!data.name || !data.room) return alert("Bitte Name und Bereich angeben.");
 
-  if (state.editing.id) {
-    await updateDoc(doc(db, "tasks", state.editing.id), data);
-  } else {
-    await addDoc(collection(db, "tasks"), {
-      ...data, robotTask: false, lastDoneAt: Date.now(), lastDoneBy: null,
-    });
+  // Neuer Bereich, der als Routine angelegt werden soll
+  if (f.get("newRoom") && f.get("asRoutine") && !isRoutine(room)) {
+    await setDoc(doc(db, "settings", "main"), { routines: [...routines(), room] }, { merge: true });
   }
-  state.editing = null;
-  render();
+
+  const id = state.sheet.data.id;
+  if (id) {
+    await updateDoc(doc(db, "tasks", id), data);
+  } else {
+    await addDoc(collection(db, "tasks"), { ...data, robotTask: false, lastDoneAt: Date.now(), lastDoneBy: null });
+  }
+  closeSheet();
 }
 
 async function deleteTask() {
-  if (!confirm(`„${state.editing.name}“ wirklich löschen?`)) return;
-  await deleteDoc(doc(db, "tasks", state.editing.id));
-  state.editing = null;
+  const t = state.sheet.data;
+  if (!confirm(`„${t.name}“ wirklich löschen?`)) return;
+  await deleteDoc(doc(db, "tasks", t.id));
+  closeSheet();
+}
+
+// Dumpliste: jede Zeile wird ein eigenes Todo in „Unsortiert“
+async function dumpThoughts(text) {
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) return;
+  const batch = writeBatch(db);
+  const now = Date.now();
+  lines.forEach((title, i) => {
+    batch.set(doc(collection(db, "users", state.user.uid, "todos")), {
+      title, category: null, inbox: true, done: false, createdAt: now + i,
+      minutes: null, effort: null, energy: null, dueDate: null, dueTime: null, repeatDays: 0, notes: "",
+    });
+  });
+  await batch.commit();
+  showToast(lines.length === 1 ? "Notiert" : `${lines.length} Gedanken notiert`);
+}
+
+async function saveTodo(form) {
+  const f = new FormData(form);
+  const category = (f.get("newCategory") || "").trim() || f.get("category") || null;
+  const data = {
+    title: f.get("title").trim(),
+    category,
+    inbox: !category,
+    minutes: Number(f.get("minutes")) || null,
+    effort: Number(f.get("effort")) || null,
+    energy: Number(f.get("energy")) || null,
+    dueDate: f.get("dueDate") || null,
+    dueTime: f.get("dueTime") || null,
+    repeatDays: Number(f.get("repeatDays")) || 0,
+    notes: f.get("notes") || "",
+  };
+  if (!data.title) return alert("Bitte einen Titel angeben.");
+  if (data.repeatDays && !data.dueDate) data.dueDate = todayKey(); // Wiederholung braucht einen Start
+  const id = state.sheet.data.id;
+  if (id) await updateDoc(doc(db, "users", state.user.uid, "todos", id), data);
+  else await addDoc(collection(db, "users", state.user.uid, "todos"), { ...data, done: false, createdAt: Date.now() });
+  closeSheet();
+}
+
+async function deleteTodo() {
+  const t = state.sheet.data;
+  if (!confirm(`„${t.title}“ wirklich löschen?`)) return;
+  await deleteDoc(doc(db, "users", state.user.uid, "todos", t.id));
+  closeSheet();
+}
+
+// Morgenfrage beantworten
+async function setEnergyLevel(value) {
+  await setDoc(doc(db, "members", state.user.uid), { energy: { [todayKey()]: value } }, { merge: true });
+}
+
+// Putzslot: Standardtermin und/oder nur diese Woche verschieben
+async function saveSlot(form) {
+  const f = new FormData(form);
+  const slot = {
+    weekday: Number(f.get("weekday")),
+    time: f.get("time") || DEFAULT_SLOT.time,
+    minutes: Math.max(15, Math.round(Number(f.get("hours")) * 60)),
+  };
+  const overrides = { ...(state.settings.slotOverrides || {}) };
+  const weekKey = dayKey(startOfWeek());
+  const moved = f.get("thisWeek");
+  if (moved) overrides[weekKey] = new Date(moved).getTime();
+  else delete overrides[weekKey];
+  // Alte Verschiebungen aufräumen (älter als diese Woche)
+  for (const k of Object.keys(overrides)) if (k < weekKey) delete overrides[k];
+  await updateDoc(doc(db, "settings", "main"), { slot, slotOverrides: overrides });
+  closeSheet();
+}
+
+async function startSlot() {
+  const { minutes } = slotThisWeek();
+  await updateDoc(doc(db, "settings", "main"), { slotRun: { startedAt: Date.now(), minutes, by: state.user.uid } });
+}
+async function stopSlot() {
+  await updateDoc(doc(db, "settings", "main"), { slotRun: null });
+}
+
+async function setStrictness(area, level) {
+  await setDoc(doc(db, "settings", "main"), { strictness: { [area]: level } }, { merge: true });
+}
+
+function closeSheet() {
+  state.sheet = null;
   render();
 }
 
@@ -268,6 +624,16 @@ function hideToast() {
   el.style.display = "none";
 }
 
+// Erscheinungsbild: wird pro Gerät gespeichert (jeder kann es anders haben)
+function applyTheme() {
+  const theme = localStorage.getItem("theme") || "auto";
+  document.documentElement.dataset.theme = theme;
+  const dark = theme === "dark" || (theme === "auto" && matchMedia("(prefers-color-scheme: dark)").matches);
+  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#1c1b19" : "#f6f3ee");
+}
+applyTheme();
+matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", applyTheme);
+
 // ---------------------------------------------------------------------
 // 5. Bildschirme zeichnen
 // ---------------------------------------------------------------------
@@ -276,8 +642,9 @@ function render() {
   if (!state.user) return (app.innerHTML = loginView());
   if (!state.members[state.user.uid]) return (app.innerHTML = nameView());
 
-  const views = { heute: todayView, raeume: roomsView, verlauf: historyView, einstellungen: settingsView };
-  app.innerHTML = headerView() + views[state.tab]() + navView() + (state.editing ? editView() : "");
+  const views = { heute: todayView, haushalt: haushaltView, meins: meinsView, verlauf: historyView, einstellungen: settingsView };
+  const sheets = { task: taskSheet, todo: todoSheet, slot: slotSheet };
+  app.innerHTML = headerView() + views[state.tab]() + navView() + (state.sheet ? sheets[state.sheet.type]() : "");
 }
 
 function loginView() {
@@ -303,7 +670,12 @@ function nameView() {
     </form>`;
 }
 
-// Datum und Wochenbilanz, z. B. „T 6 : 8 L“
+function avatar(uid) {
+  const i = Object.keys(state.members).sort().indexOf(uid);
+  return `<div class="avatar ${i === 1 ? "b" : ""}" title="${esc(memberName(uid))}">${esc(memberName(uid)[0])}</div>`;
+}
+
+// Datum und Wochenbilanz in Punkten 🍃, z. B. „T 6 : 8 L“
 function headerView() {
   const weekStart = startOfWeek();
   const uids = Object.keys(state.members).sort((a, b) => memberName(a).localeCompare(memberName(b)));
@@ -312,137 +684,452 @@ function headerView() {
     .reduce((s, c) => s + c.points, 0));
   const date = new Date().toLocaleDateString("de-DE", { weekday: "long", day: "numeric", month: "long" });
 
-  const avatar = (uid, i) => `<div class="avatar ${i ? "b" : ""}" title="${esc(memberName(uid))}">${esc(memberName(uid)[0])}</div>`;
   const balance = uids.length === 2
-    ? `${avatar(uids[0], 0)} ${sums[0]} : ${sums[1]} ${avatar(uids[1], 1)}`
-    : uids.map((u, i) => `${avatar(u, i)} ${sums[i]}`).join(" ");
+    ? `${avatar(uids[0])} ${sums[0]} : ${sums[1]} ${avatar(uids[1])}`
+    : uids.map((u, i) => `${avatar(u)} ${sums[i]}`).join(" ");
 
-  return `<div class="header"><div><div class="muted">${esc(date)}</div></div>
-          <div class="balance" title="Punkte diese Woche">${balance}</div></div>`;
+  return `<div class="header"><div class="muted">${esc(date)}</div>
+          <div class="balance points" title="Punkte diese Woche">🍃 ${balance}</div></div>`;
 }
 
-// Eine Aufgabenzeile mit Haken
+// Eine Haushaltsaufgabe mit Haken
 function taskRow(t) {
-  const f = freshness(t);
-  const st = status(f);
+  const st = status(freshness(t));
   const last = t.lastDoneBy ? `${esc(memberName(t.lastDoneBy))}, ${agoText(t.lastDoneAt)}` : "noch nicht abgehakt";
   return `
     <div class="task">
       <button class="check" data-action="done" data-id="${t.id}" aria-label="Erledigt">✓</button>
-      <div class="info" data-action="edit" data-id="${t.id}">
+      <div class="info" data-action="edit-task" data-id="${t.id}">
         <div class="name">${esc(t.name)}</div>
-        <div class="meta"><span class="dot ${st}"></span>${t.minutes} min · ${STATUS_TEXT[st]} · ${last}</div>
+        <div class="meta"><span class="dot ${st}"></span>${t.minutes} min · <span class="energy-text">🔋 ${energyOf(t)}</span> · ${STATUS_TEXT[st]} · ${last}</div>
       </div>
     </div>`;
 }
 
-// „Heute dran“: höchstens 3 Aufgaben, die fälligsten zuerst
+// Ein eigenes Todo mit Haken
+function todoRow(t) {
+  const parts = [];
+  if (t.dueDate) parts.push(`<span class="${t.dueDate < todayKey() ? "overdue" : ""}">${esc(dueText(t))}</span>`);
+  if (t.repeatDays) parts.push("↻");
+  if (t.minutes) parts.push(`${t.minutes} min`);
+  parts.push(`<span class="energy-text">🔋 ${energyOf(t)}</span>`);
+  if (t.notes) parts.push("📝");
+  return `
+    <div class="task">
+      <button class="check" data-action="todo-done" data-id="${t.id}" aria-label="Erledigt">✓</button>
+      <div class="info" data-action="edit-todo" data-id="${t.id}">
+        <div class="name">${esc(t.title)}</div>
+        <div class="meta">${parts.join(" · ")}</div>
+      </div>
+    </div>`;
+}
+
+// Energie-Karte: Morgenfrage oder Balken „34 von 75“
+function energyCard() {
+  const me = state.user.uid;
+  const budget = energyBudget(me);
+  if (budget == null) {
+    return `
+      <div class="card energy-card">
+        <div class="energy-title">🔋 Wie voll ist dein Akku heute?</div>
+        <div class="choice">${LEVELS.map((l) =>
+          `<button class="btn secondary" data-action="level" data-value="${l.value}">${l.label}<small>${l.value}</small></button>`).join("")}</div>
+      </div>`;
+  }
+  const spent = spentToday(me);
+  const pct = Math.min(100, Math.round((spent / budget) * 100));
+  const partner = partnerUid();
+  const pBudget = partner ? energyBudget(partner) : null;
+  const partnerLine = partner
+    ? `<div class="muted">${esc(memberName(partner))}: ${pBudget == null ? "Akku heute noch nicht angegeben" : `${spentToday(partner)} von ${pBudget}`}</div>` : "";
+  return `
+    <div class="card energy-card">
+      <div class="room-head" data-action="toggle-week">
+        <span class="energy-title">🔋 ${spent} von ${budget} Energie</span>
+        <span class="muted">Woche ${state.showWeek ? "▾" : "▸"}</span>
+      </div>
+      <div class="bar energy-bar" data-action="toggle-week"><div style="width:${pct}%"></div></div>
+      <div class="row-between">
+        <span class="muted">${spent >= budget ? "Akku leer. Alles Weitere ist Bonus." : `Noch ${budget - spent} übrig`}</span>
+        <button class="link small" data-action="change-level">ändern</button>
+      </div>
+      ${partnerLine}
+      ${state.showWeek ? weekChart(me) : ""}
+    </div>`;
+}
+
+// Wochenansicht: ein Balken pro Tag (verbraucht im Verhältnis zum Akku des Tages)
+function weekChart(uid) {
+  const start = startOfWeek();
+  let total = 0;
+  const cols = WEEKDAYS.map((name, i) => {
+    const from = start + i * DAY; // (Zeitumstellung: höchstens 1 Stunde Versatz, fürs Diagramm egal)
+    const dayStart = startOfDay(from + DAY / 2);
+    const spent = energySpent(uid, dayStart, startOfDay(dayStart + DAY + DAY / 2));
+    const budget = energyBudget(uid, dayKey(dayStart)) ?? DEFAULT_LEVEL;
+    total += spent;
+    const h = Math.min(100, Math.round((spent / budget) * 100));
+    const isToday = dayKey(dayStart) === todayKey();
+    return `<div class="day ${isToday ? "today" : ""}">
+      <div class="col"><div style="height:${h}%"></div></div>
+      <div class="num">${spent || ""}</div><div class="lbl">${name.slice(0, 2)}</div></div>`;
+  }).join("");
+  return `<div class="week">${cols}</div><div class="muted">Diese Woche: ${total} Energie verbraucht</div>`;
+}
+
+// Putzslot-Karte (auf „Heute“ nur am Slot-Tag oder während er läuft)
+function slotCard({ compact = false } = {}) {
+  const run = slotRunning();
+  const slot = slotThisWeek();
+  if (run) {
+    const tasks = slotSuggestions(run.leftMin);
+    return `
+      <div class="card slot running">
+        <div class="room-head"><span class="name">⏱ Putzslot läuft</span><span class="slot-left">noch ${durationText(run.leftMin)}</span></div>
+        <div class="bar"><div class="fresh" style="width:${Math.round((run.leftMin / run.minutes) * 100)}%"></div></div>
+        ${tasks.length
+          ? `<div class="muted">Passt in die restliche Zeit:</div><div class="room-tasks">${tasks.map(taskRow).join("")}</div>`
+          : `<div class="muted">Nichts Fälliges mehr, das in die Zeit passt. Stark!</div>`}
+        <button class="btn secondary" data-action="slot-stop">Putzslot beenden</button>
+      </div>`;
+  }
+  const isToday = dayKey(slot.at) === todayKey();
+  if (compact && !isToday) return "";
+  const past = Date.now() > slot.at + slot.minutes * 60000;
+  const when = `${isToday ? "Heute" : dateText(slot.at, { weekday: "long", day: "numeric", month: "numeric" })}, ${timeText(slot.at)}`;
+  return `
+    <div class="card slot">
+      <div class="room-head">
+        <span class="name">🧹 Putzslot ${past ? "war" : ""} ${esc(when)}</span>
+        <span class="muted">${durationText(slot.minutes)}${slot.moved ? " · verschoben" : ""}</span>
+      </div>
+      <div class="row">
+        <button class="btn secondary" data-action="slot-edit">Verschieben</button>
+        <button class="btn" data-action="slot-start">Jetzt starten</button>
+      </div>
+    </div>`;
+}
+
+// „Heute“: alles Fällige aus dem Haushalt und meine Todos für heute, ohne Obergrenze
 function todayView() {
   const due = visibleTasks()
-    .map((t) => ({ t, f: freshness(t) }))
-    .filter((x) => status(x.f) !== "fresh")
-    .sort((a, b) => a.f - b.f);
-  const top = due.slice(0, 3);
-  const rest = due.length - top.length;
+    .filter((t) => status(freshness(t)) !== "fresh")
+    .sort((a, b) => freshness(a) - freshness(b));
+  const todos = state.todos.filter(isDueToday)
+    .sort((a, b) => (a.dueDate + (a.dueTime || "")).localeCompare(b.dueDate + (b.dueTime || "")));
+
+  // Hinweis, wenn alles zusammen mehr Energie braucht, als heute übrig ist
+  const me = state.user.uid;
+  const budget = energyBudget(me);
+  let hint = "";
+  if (budget != null) {
+    const left = budget - spentToday(me);
+    const need = [...due, ...todos].reduce((s, x) => s + energyOf(x), 0);
+    if (left > 0 && need > left) {
+      hint = `<p class="hint">Alles zusammen bräuchte 🔋 ${need}, du hast noch ${left}. Such dir aus, was heute wirklich wichtig ist. Der Rest darf warten.</p>`;
+    }
+  }
 
   return `
-    <h1>Heute dran</h1>
-    ${top.length
-      ? `<div class="card">${top.map((x) => taskRow(x.t)).join("")}</div>`
-      : `<div class="card empty">Alles im grünen Bereich. Genieß den Tag.</div>`}
-    ${rest > 0 ? `<p class="muted">${rest} weitere Aufgaben warten unter „Räume“. Drei reichen für heute.</p>` : ""}`;
+    <h1>Heute</h1>
+    ${slotCard({ compact: true })}
+    ${energyCard()}
+    ${hint}
+    <h2>Haushalt</h2>
+    ${due.length
+      ? `<div class="card">${due.map(taskRow).join("")}</div>`
+      : `<div class="card empty">Alles im grünen Bereich.</div>`}
+    <h2>Meine Todos</h2>
+    ${todos.length
+      ? `<div class="card">${todos.map(todoRow).join("")}</div>`
+      : `<div class="card empty">Für heute steht nichts an. <button class="link" data-action="tab" data-tab="meins">Zu „Meins“</button></div>`}`;
 }
 
-// Räume mit Balken
-function roomsView() {
-  const rooms = {};
-  for (const t of visibleTasks()) (rooms[t.room] ||= []).push(t);
+// „Haushalt“: Putzslot, Umschalter Räume / Routinen, Bereiche mit Balken
+function haushaltView() {
+  const wantRoutines = state.haushaltView === "routinen";
+  const areas = {};
+  for (const t of visibleTasks()) {
+    if (isRoutine(t.room) === wantRoutines) (areas[t.room] ||= []).push(t);
+  }
 
-  const cards = Object.entries(rooms).map(([room, tasks]) => {
-    const fs = tasks.map(freshness);
-    // Balken und Farbe = Durchschnitt aller Aufgaben im Raum
-    // (so wird nicht der ganze Raum orange, nur weil eine Kleinigkeit fällig ist)
-    const avg = fs.reduce((s, f) => s + Math.max(0, Math.min(1, f)), 0) / fs.length;
-    const st = status(avg);
-    const open = state.openRooms.has(room);
+  const cards = Object.entries(areas).map(([area, tasks]) => {
+    const fill = areaFill(tasks);
+    const st = status(fill);
+    const dueCount = tasks.filter((t) => status(freshness(t)) === "due").length;
+    const open = state.openAreas.has(area);
     const sorted = [...tasks].sort((a, b) => freshness(a) - freshness(b));
-    return { room, avg, html: `
+    const level = state.settings.strictness?.[area] || "normal";
+    return { area, fill, html: `
       <div class="card">
-        <div class="room-head" data-action="toggle-room" data-room="${esc(room)}">
-          <span class="name">${esc(room)}</span>
-          <span class="muted">${STATUS_TEXT[st]} ${open ? "▾" : "▸"}</span>
+        <div class="room-head" data-action="toggle-area" data-area="${esc(area)}">
+          <span class="name">${esc(area)}</span>
+          <span class="muted">${dueCount ? `${dueCount} dran` : STATUS_TEXT[st]} ${open ? "▾" : "▸"}</span>
         </div>
-        <div class="bar" data-action="toggle-room" data-room="${esc(room)}"><div class="${st}" style="width:${Math.round(avg * 100)}%"></div></div>
-        ${open ? `<div class="room-tasks">${sorted.map(taskRow).join("")}</div>` : ""}
+        <div class="bar" data-action="toggle-area" data-area="${esc(area)}"><div class="${st}" style="width:${Math.round(fill * 100)}%"></div></div>
+        ${open ? `
+          <div class="room-tasks">${sorted.map(taskRow).join("")}</div>
+          <div class="area-foot">
+            <label class="inline">Anspruch
+              <select data-action="strictness" data-area="${esc(area)}">
+                ${Object.entries(STRICTNESS).map(([k, v]) => `<option value="${k}" ${k === level ? "selected" : ""}>${v.label}</option>`).join("")}
+              </select>
+            </label>
+            <button class="link" data-action="new-task" data-area="${esc(area)}">+ Aufgabe</button>
+          </div>` : ""}
       </div>` };
   });
-  cards.sort((a, b) => a.avg - b.avg); // leerste Räume oben
+  cards.sort((a, b) => a.fill - b.fill); // leerste Bereiche oben
+
+  // Räume: oben die Wohnung, darunter „Drumherum“ (Balkon, Keller, Garage, Garten)
+  let list;
+  if (wantRoutines) list = cards.map((c) => c.html).join("");
+  else {
+    const inside = cards.filter((c) => !OUTSIDE.includes(c.area)).map((c) => c.html).join("");
+    const outside = cards.filter((c) => OUTSIDE.includes(c.area)).map((c) => c.html).join("");
+    list = (inside ? `<h2>Wohnung</h2>${inside}` : "") + (outside ? `<h2>Drumherum</h2>${outside}` : "");
+  }
 
   return `
-    <h1>Räume</h1>
-    ${cards.map((c) => c.html).join("")}
-    <button class="btn secondary" data-action="new">+ Eigene Aufgabe</button>`;
+    <h1>Haushalt</h1>
+    ${slotCard()}
+    <div class="segmented">
+      <button class="${!wantRoutines ? "active" : ""}" data-action="haushalt-view" data-view="raeume">Räume</button>
+      <button class="${wantRoutines ? "active" : ""}" data-action="haushalt-view" data-view="routinen">Routinen</button>
+    </div>
+    ${list || `<div class="card empty">Noch nichts hier.</div>`}
+    <button class="btn secondary" data-action="new-task">+ Eigene Aufgabe</button>`;
 }
 
-// Verlauf der letzten 30 Tage
+// Rubriken in fester Reihenfolge: erst die vorgeschlagenen, dann eigene alphabetisch
+function allCategories() {
+  const used = state.todos.map((t) => t.category).filter(Boolean);
+  const extra = [...new Set(used)].filter((c) => !CATEGORIES.includes(c)).sort((a, b) => a.localeCompare(b));
+  return [...CATEGORIES, ...extra];
+}
+
+// „Meins“: Dumpliste oben, darunter offene Todos nach Rubrik gruppiert
+function meinsView() {
+  const open = state.todos.filter((t) => !t.done);
+  const byDue = (a, b) =>
+    (a.dueDate || "9999").localeCompare(b.dueDate || "9999") || (a.createdAt || 0) - (b.createdAt || 0);
+
+  const groups = [];
+  const inbox = open.filter((t) => t.inbox || !t.category).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  if (inbox.length) groups.push(["Unsortiert", inbox, true]);
+  for (const cat of allCategories()) {
+    const items = open.filter((t) => !t.inbox && t.category === cat).sort(byDue);
+    if (items.length) groups.push([cat, items, false]);
+  }
+
+  return `
+    <h1>Meins</h1>
+    <p class="muted">🔒 Nur du siehst diesen Bereich.</p>
+    <form id="dump" class="card">
+      <textarea name="text" rows="3" placeholder="Was schwirrt dir im Kopf? Ein Gedanke pro Zeile."></textarea>
+      <button class="btn">In die Liste</button>
+    </form>
+    ${groups.map(([name, items, isInbox]) => `
+      <h2>${esc(name)} <span class="muted">${items.length}</span></h2>
+      ${isInbox ? `<p class="muted">Tippe auf einen Eintrag, um ihm eine Rubrik zu geben.</p>` : ""}
+      <div class="card ${isInbox ? "inbox" : ""}">${items.map(todoRow).join("")}</div>`).join("")
+    || `<div class="card empty">Kopf ist leer. Schön!</div>`}
+    <button class="btn secondary" data-action="new-todo">+ Todo mit Details</button>`;
+}
+
+// Verlauf der letzten 30 Tage, nach Tagen gruppiert, mit Filter
 function historyView() {
-  if (!state.completions.length) return `<h1>Verlauf</h1><div class="card empty">Noch nichts erledigt.</div>`;
-  const rows = state.completions.slice(0, 60).map((c) => `
-    <div class="task"><div class="info">
-      <div class="name">${esc(c.taskName)}</div>
-      <div class="meta">${esc(memberName(c.by))} · ${agoText(c.at)} · ${c.minutes} min · ${c.points} P</div>
-    </div></div>`).join("");
-  return `<h1>Verlauf</h1><div class="card">${rows}</div>`;
+  const me = state.user.uid;
+  const filter = state.historyFilter;
+  const entries = [
+    ...state.completions.map((c) => ({
+      at: c.at, by: c.by, name: c.taskName, minutes: c.minutes, points: c.points,
+      energy: c.energy ?? energyOf(c), private: false,
+    })),
+    // Eigene Todos sieht nur man selbst
+    ...state.privateLog.map((l) => ({
+      at: l.at, by: me, name: l.title, minutes: l.minutes, points: 0, energy: l.energy,
+      private: true, category: l.category,
+    })),
+  ].filter((e) => filter === "alle" || e.by === filter).sort((a, b) => b.at - a.at);
+
+  const chips = [["alle", "Alle"], [me, "Ich"], ...(partnerUid() ? [[partnerUid(), memberName(partnerUid())]] : [])]
+    .map(([id, label]) => `<button class="chip ${filter === id ? "active" : ""}" data-action="history-filter" data-id="${id}">${esc(label)}</button>`).join("");
+
+  const days = {};
+  for (const e of entries) (days[dayKey(e.at)] ||= []).push(e);
+
+  const dayLabel = (key) => {
+    const diff = Math.round((startOfDay(Date.now()) - keyToMs(key)) / DAY);
+    if (diff === 0) return "Heute";
+    if (diff === 1) return "Gestern";
+    return dateText(keyToMs(key), { weekday: "long", day: "numeric", month: "long" });
+  };
+
+  const html = Object.entries(days).map(([key, list]) => {
+    const min = list.reduce((s, e) => s + (e.minutes || 0), 0);
+    const pts = list.reduce((s, e) => s + e.points, 0);
+    const en = list.reduce((s, e) => s + e.energy, 0);
+    const rows = list.map((e) => `
+      <div class="task"><div class="info">
+        <div class="name">${e.private ? "🔒 " : ""}${esc(e.name)}</div>
+        <div class="meta">${esc(memberName(e.by))} · ${timeText(e.at)}${e.minutes ? ` · ${e.minutes} min` : ""}${e.points ? ` · <span class="points-text">🍃 ${e.points}</span>` : ""} · <span class="energy-text">🔋 ${e.energy}</span>${e.category ? ` · ${esc(e.category)}` : ""}</div>
+      </div></div>`).join("");
+    return `
+      <h2>${esc(dayLabel(key))}</h2>
+      <p class="muted day-sum">${list.length} erledigt · ${durationText(min)}${pts ? ` · 🍃 ${pts}` : ""} · 🔋 ${en}</p>
+      <div class="card">${rows}</div>`;
+  }).join("");
+
+  return `
+    <h1>Verlauf</h1>
+    <div class="chips">${chips}</div>
+    ${html || `<div class="card empty">Noch nichts erledigt.</div>`}`;
 }
 
 function settingsView() {
+  const theme = localStorage.getItem("theme") || "auto";
+  const opt = (v, label) => `<option value="${v}" ${theme === v ? "selected" : ""}>${label}</option>`;
+  const slot = { ...DEFAULT_SLOT, ...(state.settings.slot || {}) };
   return `
     <h1>Einstellungen</h1>
+    <div class="card">
+      <label class="first">Erscheinungsbild</label>
+      <select data-action="theme">${opt("auto", "Automatisch (wie iPhone)")}${opt("light", "Hell")}${opt("dark", "Dunkel")}</select>
+    </div>
     <div class="card switch">
       <div><b>Saug- und Wischroboter</b><div class="muted">Längere Intervalle fürs Saugen und Wischen, dazu Roboter-Aufgaben</div></div>
       <input type="checkbox" data-action="robot" ${state.settings.robot ? "checked" : ""}>
     </div>
+    <div class="card switch" data-action="slot-edit">
+      <div><b>Putzslot</b><div class="muted">${WEEKDAYS[slot.weekday]}, ${esc(slot.time)} · ${durationText(slot.minutes)}</div></div>
+      <span class="muted">ändern ▸</span>
+    </div>
     <form id="rename" class="card">
-      <label>Dein Name</label>
+      <label class="first">Dein Name</label>
       <input name="name" value="${esc(memberName(state.user.uid))}" maxlength="20">
       <button class="btn secondary">Speichern</button>
     </form>
-    <p class="muted">Punkte: 1 + 1 je angefangene 10 Minuten der eingestellten Dauer.</p>
+    <div class="card muted">
+      <p><b class="points-text">🍃 Punkte</b> (Fairness im Haushalt): 1 + 1 je angefangene 10 Minuten.</p>
+      <p><b class="energy-text">🔋 Energie</b> (für dich selbst): je angefangene 10 Minuten 2 (leicht), 4 (mittel) oder 6 (schwer). Ein voller Akku hat 100. Bei jeder Aufgabe kannst du einen eigenen Wert eintragen, wenn du aus Erfahrung weißt, wie anstrengend sie ist.</p>
+    </div>
     <button class="btn secondary" data-action="logout">Abmelden</button>`;
 }
 
 function navView() {
-  const tabs = [["heute", "☀︎", "Heute"], ["raeume", "▤", "Räume"], ["verlauf", "↺", "Verlauf"], ["einstellungen", "⚙︎", "Einstellungen"]];
+  const tabs = [["heute", "☀︎", "Heute"], ["haushalt", "⌂", "Haushalt"], ["meins", "✎", "Meins"],
+    ["verlauf", "↺", "Verlauf"], ["einstellungen", "⚙︎", "Einstellungen"]];
   return `<nav>${tabs.map(([id, icon, label]) =>
     `<button class="${state.tab === id ? "active" : ""}" data-action="tab" data-tab="${id}"><span>${icon}</span>${label}</button>`).join("")}</nav>`;
 }
 
-// Bearbeiten-Fenster (auch für neue Aufgaben)
-function editView() {
-  const t = state.editing;
-  const rooms = [...new Set(state.tasks.map((x) => x.room))].sort();
+// Auswahl „Anstrengung“ (leer = automatisch)
+function effortSelect(value) {
+  return `<select name="effort">
+    <option value="">automatisch</option>
+    ${Object.entries(EFFORT).map(([k, v]) => `<option value="${k}" ${Number(value) === Number(k) ? "selected" : ""}>${v}</option>`).join("")}
+  </select>`;
+}
+
+// Bearbeiten-Fenster für Haushaltsaufgaben (auch für neue)
+function taskSheet() {
+  const t = state.sheet.data;
+  const areas = [...new Set([...state.tasks.map((x) => x.room), t.room])].filter(Boolean).sort((a, b) => a.localeCompare(b));
+  const rooms = areas.filter((a) => !isRoutine(a));
+  const routs = areas.filter((a) => isRoutine(a));
+  const option = (r) => `<option ${r === t.room ? "selected" : ""}>${esc(r)}</option>`;
   // Intervall in der passendsten Einheit anzeigen
   const unit = t.days % 30 === 0 ? 30 : t.days % 7 === 0 ? 7 : 1;
   const unitOpt = (v, label) => `<option value="${v}" ${unit === v ? "selected" : ""}>${label}</option>`;
   return `
     <div class="sheet-bg" data-action="close">
-      <form id="edit" class="sheet">
+      <form id="task" class="sheet">
         <h2>${t.id ? "Aufgabe bearbeiten" : "Neue Aufgabe"}</h2>
         <label>Name</label><input name="name" value="${esc(t.name)}" required>
-        <label>Raum</label>
-        <select name="room">${rooms.map((r) => `<option ${r === t.room ? "selected" : ""}>${esc(r)}</option>`).join("")}</select>
-        <input name="newRoom" placeholder="… oder neuen Raum eintippen" style="margin-top:6px">
+        <label>Raum oder Routine</label>
+        <select name="room">
+          <optgroup label="Räume">${rooms.map(option).join("")}</optgroup>
+          <optgroup label="Routinen">${routs.map(option).join("")}</optgroup>
+        </select>
+        <input name="newRoom" placeholder="… oder neuen Bereich eintippen" style="margin-top:6px">
+        <label class="check-label"><input type="checkbox" name="asRoutine"> neuer Bereich ist eine Routine (kein Raum)</label>
         <label>Dauer in Minuten (bestimmt die Punkte)</label>
         <input name="minutes" type="number" inputmode="numeric" min="1" value="${t.minutes}" required>
         <label>Intervall</label>
         <div class="row">
-          <input name="every" type="number" inputmode="numeric" min="1" value="${round1(t.days / unit)}" step="any" required>
+          <input name="every" type="number" inputmode="decimal" min="0.1" value="${round1(t.days / unit)}" step="any" required>
           <select name="unit">${unitOpt(1, "Tage")}${unitOpt(7, "Wochen")}${unitOpt(30, "Monate")}</select>
         </div>
         <label>Intervall mit Roboter (leer = gleich)</label>
-        <input name="robotDays" type="number" inputmode="numeric" min="1" step="any" value="${t.robotDays ? round1(t.robotDays / unit) : ""}" placeholder="gleiche Einheit wie oben">
+        <input name="robotDays" type="number" inputmode="decimal" min="0.1" step="any" value="${t.robotDays ? round1(t.robotDays / unit) : ""}" placeholder="gleiche Einheit wie oben">
+        <div class="row">
+          <div><label>Anstrengung</label>${effortSelect(t.effort)}</div>
+          <div><label>Energie 🔋</label><input name="energy" type="number" inputmode="numeric" min="1" value="${t.energy || ""}" placeholder="auto: ${energyOf({ ...t, energy: null })}"></div>
+        </div>
         <button class="btn">Speichern</button>
-        ${t.id ? `<button type="button" class="btn danger" data-action="delete">Löschen</button>` : ""}
+        ${t.id ? `<button type="button" class="btn danger" data-action="delete-task">Löschen</button>` : ""}
+        <button type="button" class="btn secondary" data-action="close">Abbrechen</button>
+      </form>
+    </div>`;
+}
+
+// Details eines eigenen Todos: Rubrik, Termin, Wiederholung, Notizen
+function todoSheet() {
+  const t = state.sheet.data;
+  const cats = allCategories();
+  return `
+    <div class="sheet-bg" data-action="close">
+      <form id="todo" class="sheet">
+        <h2>${t.id ? "Todo" : "Neues Todo"}</h2>
+        <label>Titel</label><input name="title" value="${esc(t.title)}" required>
+        <label>Rubrik</label>
+        <select name="category">
+          <option value="">– noch unsortiert –</option>
+          ${cats.map((c) => `<option ${c === t.category ? "selected" : ""}>${esc(c)}</option>`).join("")}
+        </select>
+        <input name="newCategory" placeholder="… oder neue Rubrik eintippen" style="margin-top:6px">
+        <div class="row">
+          <div><label>Fällig am</label><input name="dueDate" type="date" value="${esc(t.dueDate || "")}"></div>
+          <div><label>Uhrzeit</label><input name="dueTime" type="time" value="${esc(t.dueTime || "")}"></div>
+        </div>
+        <label>Wiederholen</label>
+        <select name="repeatDays">${REPEATS.map(([d, label]) => `<option value="${d}" ${Number(t.repeatDays || 0) === d ? "selected" : ""}>${label}</option>`).join("")}</select>
+        <div class="row">
+          <div><label>Dauer (min)</label><input name="minutes" type="number" inputmode="numeric" min="1" value="${t.minutes || ""}" placeholder="10"></div>
+          <div><label>Anstrengung</label>${effortSelect(t.effort)}</div>
+          <div><label>Energie 🔋</label><input name="energy" type="number" inputmode="numeric" min="1" value="${t.energy || ""}" placeholder="auto: ${energyOf({ ...t, energy: null })}"></div>
+        </div>
+        <label>Notizen</label>
+        <textarea name="notes" rows="4" placeholder="z. B. Öl 10W-30, Ölfilter schon bestellt">${esc(t.notes || "")}</textarea>
+        <button class="btn">Speichern</button>
+        ${t.id ? `<button type="button" class="btn energy" data-action="todo-done-sheet" data-id="${t.id}">Erledigt</button>` : ""}
+        ${t.id ? `<button type="button" class="btn danger" data-action="delete-todo">Löschen</button>` : ""}
+        <button type="button" class="btn secondary" data-action="close">Abbrechen</button>
+      </form>
+    </div>`;
+}
+
+// Putzslot verschieben (nur diese Woche) oder Standardtermin ändern
+function slotSheet() {
+  const slot = { ...DEFAULT_SLOT, ...(state.settings.slot || {}) };
+  const current = slotThisWeek();
+  // Wert für das Feld „datetime-local“: 2026-12-19T10:00
+  const local = (ms) => `${dayKey(ms)}T${timeText(ms)}`;
+  return `
+    <div class="sheet-bg" data-action="close">
+      <form id="slot" class="sheet">
+        <h2>Putzslot</h2>
+        <label>Nur diese Woche (leer = Standardtermin)</label>
+        <input name="thisWeek" type="datetime-local" value="${current.moved ? local(current.at) : ""}">
+        <h2>Standardtermin jede Woche</h2>
+        <div class="row">
+          <div><label>Tag</label><select name="weekday">${WEEKDAYS.map((d, i) => `<option value="${i}" ${Number(slot.weekday) === i ? "selected" : ""}>${d}</option>`).join("")}</select></div>
+          <div><label>Uhrzeit</label><input name="time" type="time" value="${esc(slot.time)}"></div>
+        </div>
+        <label>Dauer in Stunden</label>
+        <input name="hours" type="number" inputmode="decimal" min="0.25" step="0.25" value="${slot.minutes / 60}">
+        <button class="btn">Speichern</button>
         <button type="button" class="btn secondary" data-action="close">Abbrechen</button>
       </form>
     </div>`;
@@ -460,23 +1147,43 @@ document.addEventListener("click", (e) => {
   if (a === "close" && el.classList.contains("sheet-bg") && e.target !== el) return;
 
   if (a === "done") completeTask(el.dataset.id);
-  if (a === "edit") { state.editing = { ...state.tasks.find((t) => t.id === el.dataset.id) }; render(); }
-  if (a === "new") { state.editing = { name: "", room: "Allgemein", minutes: 10, days: 7, robotDays: null }; render(); }
-  if (a === "close") { state.editing = null; render(); }
-  if (a === "delete") deleteTask();
-  if (a === "tab") { state.tab = el.dataset.tab; render(); window.scrollTo(0, 0); }
-  if (a === "toggle-room") {
-    const r = el.dataset.room;
-    state.openRooms.has(r) ? state.openRooms.delete(r) : state.openRooms.add(r);
+  if (a === "todo-done") completeTodo(el.dataset.id);
+  if (a === "todo-done-sheet") { completeTodo(el.dataset.id); closeSheet(); }
+  if (a === "edit-task") { state.sheet = { type: "task", data: { ...state.tasks.find((t) => t.id === el.dataset.id) } }; render(); }
+  if (a === "new-task") {
+    const room = el.dataset.area || (state.haushaltView === "routinen" ? routines()[0] : "Küche");
+    state.sheet = { type: "task", data: { name: "", room, minutes: 10, days: 7, robotDays: null } };
     render();
+  }
+  if (a === "edit-todo") { state.sheet = { type: "todo", data: { ...state.todos.find((t) => t.id === el.dataset.id) } }; render(); }
+  if (a === "new-todo") { state.sheet = { type: "todo", data: { title: "", category: null } }; render(); }
+  if (a === "slot-edit") { state.sheet = { type: "slot" }; render(); }
+  if (a === "slot-start") startSlot();
+  if (a === "slot-stop") stopSlot();
+  if (a === "close") closeSheet();
+  if (a === "delete-task") deleteTask();
+  if (a === "delete-todo") deleteTodo();
+  if (a === "tab") { state.tab = el.dataset.tab; render(); window.scrollTo(0, 0); }
+  if (a === "haushalt-view") { state.haushaltView = el.dataset.view; render(); }
+  if (a === "history-filter") { state.historyFilter = el.dataset.id; render(); }
+  if (a === "toggle-area") {
+    const r = el.dataset.area;
+    state.openAreas.has(r) ? state.openAreas.delete(r) : state.openAreas.add(r);
+    render();
+  }
+  if (a === "toggle-week") { state.showWeek = !state.showWeek; render(); }
+  if (a === "level") setEnergyLevel(Number(el.dataset.value));
+  if (a === "change-level") {
+    setDoc(doc(db, "members", state.user.uid), { energy: { [todayKey()]: null } }, { merge: true });
   }
   if (a === "logout") signOut(auth);
 });
 
 document.addEventListener("change", (e) => {
-  if (e.target.dataset.action === "robot") {
-    setDoc(doc(db, "settings", "main"), { robot: e.target.checked }, { merge: true });
-  }
+  const a = e.target.dataset.action;
+  if (a === "robot") setDoc(doc(db, "settings", "main"), { robot: e.target.checked }, { merge: true });
+  if (a === "theme") { localStorage.setItem("theme", e.target.value); applyTheme(); }
+  if (a === "strictness") setStrictness(e.target.dataset.area, e.target.value);
 });
 
 document.addEventListener("submit", async (e) => {
@@ -508,11 +1215,18 @@ document.addEventListener("submit", async (e) => {
     if (form.id === "rename") showToast("Gespeichert");
   }
 
-  if (form.id === "edit") saveTask(form);
+  if (form.id === "task") saveTask(form);
+  if (form.id === "todo") saveTodo(form);
+  if (form.id === "slot") saveSlot(form);
+  if (form.id === "dump") { await dumpThoughts(new FormData(form).get("text")); form.reset(); }
 });
 
-// Jede Minute neu zeichnen, damit die Balken langsam leerer werden
-setInterval(() => { if (!state.editing) render(); }, 60 * 1000);
+// Jede Minute neu zeichnen, damit Balken und Putzslot-Timer weiterlaufen
+// (nicht, solange ein Fenster offen ist oder gerade getippt wird)
+setInterval(() => {
+  const typing = document.activeElement?.matches?.("input, textarea, select");
+  if (!state.sheet && !typing) render();
+}, 60 * 1000);
 
 // Offline-Fähigkeit und „Zum Home-Bildschirm“
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");

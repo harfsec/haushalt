@@ -300,3 +300,9 @@ img.avatar { object-fit: cover; display: block; }
 .muted.small { font-size: 13px; }
 .small-note { margin: 4px 0 12px; font-size: 13px; }
 .admin { border: 1px solid var(--danger-bg); }
+
+/* KI: Gedanken ausschütten */
+.ai-row.off { opacity: 0.45; }
+.ai-title input[type="text"], .ai-title input:not([type]) { flex: 1; font-weight: 600; }
+.ai-title input[type="checkbox"] { flex: none; width: 22px; height: 22px; }
+.ai-row .row input[type="number"] { flex: 0 0 64px; }

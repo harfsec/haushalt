@@ -100,6 +100,7 @@ const state = {
   statsOffset: 0,         // 0 = aktuelle Periode, -1 = davor …
   scrollToDay: null,      // nach dem Zeichnen zu diesem Tag im Verlauf springen
   aiBusy: false,          // KI sortiert gerade
+  dumpText: "",           // was gerade im Gedanken-Feld steht (bleibt beim Neuzeichnen erhalten)
   sheet: null,            // offenes Fenster: { type: "task" | "todo" | "slot", data }
   lastAction: null,       // für „Rückgängig“
   authError: "",
@@ -823,7 +824,7 @@ function render() {
 
   const views = { heute: todayView, haushalt: haushaltView, meins: meinsView, verlauf: historyView, einstellungen: settingsView };
   const sheets = { task: taskSheet, todo: todoSheet, slot: slotSheet, slotEnd: slotEndSheet,
-    reset: resetSheet, profile: profileSheet, ai: aiSheet };
+    reset: resetSheet, profile: profileSheet, ai: aiSheet, aiDump: aiDumpSheet };
   app.innerHTML = headerView() + views[state.tab]() + navView() + (state.sheet ? sheets[state.sheet.type]() : "");
   // Solange ein Fenster offen ist, scrollt nur das Fenster, nicht die Liste dahinter
   document.body.classList.toggle("sheet-open", !!state.sheet);
@@ -1217,8 +1218,12 @@ function meinsView() {
     <h1>Meins</h1>
     <p class="muted">🔒 Nur du siehst diesen Bereich.</p>
     <form id="dump" class="card">
-      <textarea name="text" rows="3" placeholder="Was schwirrt dir im Kopf? Ein Gedanke pro Zeile."></textarea>
-      <button class="btn">In die Liste</button>
+      ${state.settings.ai ? `
+      <textarea name="text" rows="6" placeholder="Was schwirrt dir im Kopf? Schreib einfach drauflos, gern wild durcheinander. Die KI macht daraus Todos.">${esc(state.dumpText)}</textarea>
+      <button class="btn ai-btn" data-how="ai" ${state.aiBusy ? "disabled" : ""}>${state.aiBusy ? "KI denkt nach …" : "✨ Mit KI zu Todos machen"}</button>
+      <button class="btn secondary" data-how="plain">Ohne KI notieren</button>` : `
+      <textarea name="text" rows="3" placeholder="Was schwirrt dir im Kopf? Ein Gedanke pro Zeile.">${esc(state.dumpText)}</textarea>
+      <button class="btn">In die Liste</button>`}
     </form>
     ${groups.map(([name, items, isInbox]) => `
       <div class="row-between group-head"><h2>${esc(name)} <span class="muted">${items.length}</span></h2>
@@ -1711,6 +1716,106 @@ async function applyAi(form) {
   showToast(`${n} Todos einsortiert`);
 }
 
+// ----- KI: Gedanken ausschütten -----
+
+// Fließtext (und ggf. bisherige Liste + Änderungswunsch) an die KI schicken
+async function aiDump(text, wish = "", previous = []) {
+  if (state.aiBusy) return;
+  if (!text.trim()) return showToast("Schreib erst etwas ins Feld.");
+  state.aiBusy = true;
+  render();
+  try {
+    const token = await state.user.getIdToken();
+    const res = await fetch(AI_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ mode: "dump", text, wish, previous, categories: allCategories(), today: todayKey() }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `Fehler ${res.status}`);
+    state.sheet = { type: "aiDump", text, todos: (data.todos || []).map((t) => ({ ...t, use: true })), wish: "" };
+  } catch (err) {
+    showToast(`KI ging gerade nicht: ${err.message}`);
+  } finally {
+    state.aiBusy = false;
+    render();
+  }
+}
+
+// Vorschläge mit allen Feldern zum Nachbearbeiten anzeigen
+function aiDumpSheet() {
+  const { todos, wish } = state.sheet;
+  const cats = allCategories();
+  const rows = todos.map((t, i) => {
+    const options = [...new Set([...cats, t.category].filter(Boolean))];
+    return `
+      <div class="ai-row ${t.use ? "" : "off"}">
+        <div class="row ai-title">
+          <input type="checkbox" name="use-${i}" ${t.use ? "checked" : ""} aria-label="Übernehmen">
+          <input name="title-${i}" value="${esc(t.title)}" aria-label="Titel">
+        </div>
+        <div class="row">
+          <select name="cat-${i}" aria-label="Rubrik">${options.map((c) => `<option ${c === t.category ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>
+          <input name="min-${i}" type="number" inputmode="numeric" min="1" value="${t.minutes}" aria-label="Minuten">
+          <select name="eff-${i}" aria-label="Anstrengung">${Object.entries(EFFORT).map(([k, v]) => `<option value="${k}" ${Number(k) === t.effort ? "selected" : ""}>${v}</option>`).join("")}</select>
+        </div>
+        <div class="row">
+          <input name="due-${i}" type="date" value="${esc(t.dueDate || "")}" aria-label="Datum">
+          <input name="notes-${i}" value="${esc(t.notes || "")}" placeholder="Notiz (optional)" aria-label="Notiz">
+        </div>
+        ${cats.includes(t.category) ? "" : `<div class="muted">Neue Rubrik vorgeschlagen</div>`}
+      </div>`;
+  }).join("");
+  const n = todos.filter((t) => t.use).length;
+  return `
+    <div class="sheet-bg" data-action="close">
+      <form id="aiDump" class="sheet">
+        ${sheetTop("✨ Deine Todos")}
+        <p class="muted">Sieh dir alles an und ändere, was nicht passt. Häkchen weg = wird nicht übernommen.</p>
+        ${rows || `<div class="card empty">Die KI hat keine Todos gefunden.</div>`}
+        <button class="btn" data-how="apply" ${n ? "" : "disabled"}>${n} Todo${n === 1 ? "" : "s"} übernehmen</button>
+        <label>Etwas anders haben? Sag es der KI:</label>
+        <textarea name="wish" rows="2" placeholder="z. B. „Einkaufen als ein Todo“ oder „Steuer ist dringend, bis Freitag“">${esc(wish || "")}</textarea>
+        <button class="btn secondary" data-how="wish" ${state.aiBusy ? "disabled" : ""}>${state.aiBusy ? "KI überarbeitet …" : "✨ Nochmal mit Wunsch"}</button>
+        <button type="button" class="btn secondary" data-action="close">Abbrechen</button>
+      </form>
+    </div>`;
+}
+
+// Was gerade im Vorschlags-Fenster steht, in den Zustand übernehmen (damit nichts verloren geht)
+function readAiDump(form) {
+  const f = new FormData(form);
+  state.sheet.todos = state.sheet.todos.map((t, i) => ({
+    use: !!f.get(`use-${i}`),
+    title: (f.get(`title-${i}`) || "").trim(),
+    category: f.get(`cat-${i}`) || t.category,
+    minutes: Number(f.get(`min-${i}`)) || t.minutes,
+    effort: Number(f.get(`eff-${i}`)) || t.effort,
+    dueDate: f.get(`due-${i}`) || "",
+    notes: f.get(`notes-${i}`) || "",
+  }));
+  state.sheet.wish = f.get("wish") || "";
+}
+
+async function applyAiDump() {
+  const list = state.sheet.todos.filter((t) => t.use && t.title);
+  closeSheet();
+  if (!list.length) return;
+  const batch = writeBatch(db);
+  const now = Date.now();
+  list.forEach((t, i) => {
+    batch.set(doc(collection(db, "users", state.user.uid, "todos")), {
+      title: t.title, category: t.category || null, inbox: !t.category, done: false, createdAt: now + i,
+      minutes: t.minutes || null, effort: t.effort || null, energy: null,
+      dueDate: t.dueDate || null, dueTime: null, repeatDays: 0, notes: t.notes || "",
+    });
+  });
+  await batch.commit();
+  state.dumpText = "";
+  render();
+  showToast(`${list.length} Todo${list.length === 1 ? "" : "s"} übernommen`);
+}
+
 function navView() {
   const tabs = [["heute", "☀︎", "Heute"], ["haushalt", "⌂", "Haushalt"], ["meins", "✎", "Meins"],
     ["verlauf", "↺", "Verlauf"], ["einstellungen", "⚙︎", "Einstellungen"]];
@@ -1924,6 +2029,15 @@ document.addEventListener("change", (e) => {
 // Energie-Vorschau sofort anpassen, wenn Dauer oder Anstrengung geändert werden
 document.addEventListener("input", (e) => {
   const form = e.target.form;
+  if (form?.id === "dump") state.dumpText = e.target.value;
+  if (form?.id === "aiDump") {
+    readAiDump(form);
+    // Zähler auf dem Knopf und ausgegraute Zeilen sofort anpassen
+    const n = state.sheet.todos.filter((t) => t.use).length;
+    const btn = form.querySelector('[data-how="apply"]');
+    if (btn) { btn.textContent = `${n} Todo${n === 1 ? "" : "s"} übernehmen`; btn.disabled = !n; }
+    form.querySelectorAll(".ai-row").forEach((row, i) => row.classList.toggle("off", !state.sheet.todos[i]?.use));
+  }
   if (!form || !["task", "todo"].includes(form.id) || !["minutes", "effort"].includes(e.target.name)) return;
   const f = new FormData(form);
   const auto = energyOf({ minutes: Number(f.get("minutes")) || null, effort: Number(f.get("effort")) || null });
@@ -1964,7 +2078,22 @@ document.addEventListener("submit", async (e) => {
   if (form.id === "slot") saveSlot(form);
   if (form.id === "reset") resetData(form);
   if (form.id === "ai") applyAi(form);
-  if (form.id === "dump") { await dumpThoughts(new FormData(form).get("text")); form.reset(); }
+  if (form.id === "dump") {
+    const text = new FormData(form).get("text");
+    if (e.submitter?.dataset.how === "ai") return aiDump(text);
+    await dumpThoughts(text);
+    state.dumpText = "";
+    form.reset();
+  }
+  if (form.id === "aiDump") {
+    readAiDump(form);
+    if (e.submitter?.dataset.how === "wish") {
+      const { text, todos, wish } = state.sheet;
+      if (!wish.trim()) return showToast("Schreib erst, was anders sein soll.");
+      return aiDump(text, wish, todos.filter((t) => t.use));
+    }
+    applyAiDump();
+  }
 });
 
 // Jede Minute neu zeichnen, damit Balken und Putzslot-Timer weiterlaufen

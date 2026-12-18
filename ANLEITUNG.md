@@ -60,6 +60,10 @@ Voraussetzung: Blaze-Tarif ist aktiv und du hast einen API-Schlüssel von consol
    Das dauert beim ersten Mal ein paar Minuten. Am Ende steht „Deploy complete!“.
 6. In der App: Einstellungen > „KI-Sortierung“ einschalten. In „Meins“ erscheint dann über der Dumpliste der Knopf „✨ Sortieren“.
 
+**KI-Funktion aktualisieren** (wenn ein Update das sagt): Cloud Shell öffnen und eingeben:
+`cd ~/haushalt && git pull && npx firebase-tools deploy --only functions --project haushalts-app-91a5d --force`
+(Falls „No such file or directory“ kommt: Schritt 2 bis 3 wiederholen, dann Schritt 5. Den Schlüssel musst du nicht neu eingeben.)
+
 Kosten: Die App nutzt das günstigste Modell (Claude Haiku 5.5). Ein Sortiervorgang kostet weniger als 0,1 Cent. In der Anthropic-Konsole kannst du zusätzlich ein Ausgabelimit pro Monat setzen.
 
 ## Dateien

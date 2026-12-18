@@ -1484,11 +1484,21 @@ function settingsView() {
 
 // ----- Profil, Level -----
 
-// Level aus EP: Level 2 braucht 100 EP, jedes weitere Level 50 EP mehr als das vorige
+// Level aus EP: Level 2 braucht 500 EP, jedes weitere Level 250 EP mehr als das vorige.
+// Höchstes Level ist 30 (bei normalem Tempo etwa zwei Jahre).
+const MAX_LEVEL = 30;
+const LEVEL_TITLES = [
+  [1, "Krümelkämpfer"], [4, "Spülschwamm-Azubi"], [7, "Wäscheflüsterer"],
+  [10, "Fleckenjäger"], [13, "Ordnungshüter"], [16, "Staubsauger-Dompteur"],
+  [19, "Putzprofi"], [22, "Haushaltsheld"], [25, "Großmeister des Glanzes"],
+  [30, "Haushaltslegende 👑"],
+];
 function levelInfo(xp) {
-  let level = 1, need = 100, rest = Math.max(0, xp || 0);
-  while (rest >= need) { rest -= need; level++; need = 100 + (level - 1) * 50; }
-  return { level, into: rest, need };
+  let level = 1, need = 500, rest = Math.max(0, xp || 0);
+  while (level < MAX_LEVEL && rest >= need) { rest -= need; level++; need = 500 + (level - 1) * 250; }
+  let title = LEVEL_TITLES[0][1];
+  for (const [from, name] of LEVEL_TITLES) if (level >= from) title = name;
+  return { level, into: rest, need, title, max: level >= MAX_LEVEL };
 }
 
 function openStress(uid) {
@@ -1511,10 +1521,10 @@ function profileSheet() {
         <div class="profile-head">
           ${avatar(uid, { big: true })}
           <div><div class="profile-name">${esc(memberName(uid))}</div>
-          <div class="level">⭐ Level ${lv.level}</div></div>
+          <div class="level">⭐ Level ${lv.level} · ${lv.title}</div></div>
         </div>
-        <div class="bar xp-bar"><div style="width:${Math.round((lv.into / lv.need) * 100)}%"></div></div>
-        <div class="muted">${lv.into} von ${lv.need} EP bis Level ${lv.level + 1} · insgesamt ${m.xp || 0} EP</div>
+        <div class="bar xp-bar"><div style="width:${lv.max ? 100 : Math.round((lv.into / lv.need) * 100)}%"></div></div>
+        <div class="muted">${lv.max ? "Höchstes Level erreicht" : `${lv.into} von ${lv.need} EP bis Level ${lv.level + 1}`} · insgesamt ${m.xp || 0} EP</div>
         <div class="card stat-row">
           <div><b class="points-text">${week}</b><span>🍃 Woche</span></div>
           <div><b class="points-text">${month}</b><span>🍃 Monat</span></div>

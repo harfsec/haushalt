@@ -1590,7 +1590,8 @@ function resetSheet() {
     <div class="sheet-bg" data-action="close">
       <form id="reset" class="sheet">
         ${sheetTop("Bist du sicher?")}
-        <p>Wenn du auf <b>Bestätigen</b> tippst, werden alle Einträge gelöscht (Verlauf, Punkte, Energie, EP, Statistik, Putzslot dieser Woche) und alle Aufgaben auf den Standard-Aufgabenkatalog zurückgesetzt. Eigene Aufgaben und geänderte Zeiten gehen dabei verloren. Das lässt sich nicht rückgängig machen.</p>
+        <p>Wenn du auf <b>Bestätigen</b> tippst, werden alle Einträge gelöscht (Verlauf, Punkte, Energie, Statistik, Putzslot dieser Woche) und alle Aufgaben auf den Standard-Aufgabenkatalog zurückgesetzt. Eigene Aufgaben und geänderte Zeiten gehen dabei verloren. Das lässt sich nicht rückgängig machen.</p>
+        <label class="check-label"><input type="checkbox" name="xp" checked> Auch EP und Level von euch beiden zurücksetzen</label>
         <label class="check-label"><input type="checkbox" name="todos"> Auch meine eigenen Todos aus „Meins“ löschen</label>
         <p class="muted">Eure Namen und Profilbilder bleiben. ${partnerUid() ? `Die privaten Todos von ${esc(memberName(partnerUid()))} bleiben, die kann nur die Person selbst löschen.` : ""}</p>
         <button class="btn danger">Bestätigen</button>
@@ -1622,7 +1623,7 @@ async function resetData(form) {
   await removeAll("stats");
   await removeAll("users", uid, "log");
   if (f.get("todos")) await removeAll("users", uid, "todos");
-  await inChunks(Object.keys(state.members), (b, u) => b.update(doc(db, "members", u), { xp: 0, energy: {}, stress: [] }));
+  await inChunks(Object.keys(state.members), (b, u) => b.update(doc(db, "members", u), f.get("xp") ? { xp: 0, energy: {}, stress: [] } : { energy: {}, stress: [] }));
   // Aufgaben: zurück auf den Standard-Katalog, alles startet „frisch“
   const now = Date.now();
   await removeAll("tasks");

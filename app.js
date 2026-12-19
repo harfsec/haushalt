@@ -1221,7 +1221,8 @@ function meinsView() {
       ${state.settings.ai ? `
       <textarea name="text" rows="6" placeholder="Was schwirrt dir im Kopf? Schreib einfach drauflos, gern wild durcheinander. Die KI macht daraus Todos.">${esc(state.dumpText)}</textarea>
       <button class="btn ai-btn" data-how="ai" ${state.aiBusy ? "disabled" : ""}>${state.aiBusy ? "KI denkt nach …" : "✨ Mit KI zu Todos machen"}</button>
-      <button class="btn secondary" data-how="plain">Ohne KI notieren</button>` : `
+      <button class="btn secondary" data-how="plain">Ohne KI notieren</button>
+      <p class="muted small-note">Ohne KI wird jede Zeile ein eigenes Todo.</p>` : `
       <textarea name="text" rows="3" placeholder="Was schwirrt dir im Kopf? Ein Gedanke pro Zeile.">${esc(state.dumpText)}</textarea>
       <button class="btn">In die Liste</button>`}
     </form>
@@ -2081,6 +2082,10 @@ document.addEventListener("submit", async (e) => {
   if (form.id === "dump") {
     const text = new FormData(form).get("text");
     if (e.submitter?.dataset.how === "ai") return aiDump(text);
+    // Langer Fließtext ohne Zeilenumbruch würde ein einziges Todo – lieber nachfragen
+    const t = text.trim();
+    if (state.settings.ai && t.length > 80 && !t.includes("\n")
+        && confirm("Das wird ein einziges Todo. Lieber mit KI aufteilen?")) return aiDump(text);
     await dumpThoughts(text);
     state.dumpText = "";
     form.reset();

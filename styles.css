@@ -365,3 +365,8 @@ nav button { font-size: 10.5px; }
 .tl-block.short { display: flex; align-items: center; gap: 8px; padding: 0 10px; }
 .tl-block.short .tl-title { font-size: 13px; flex: 1; min-width: 0; }
 .tl-block.short .tl-meta { font-size: 11px; white-space: nowrap; }
+.along-card { border-left: 5px solid var(--soon); }
+.order-item { touch-action: auto; }
+.order-item.dragging-order { background: var(--energy-soft); border-radius: 10px; }
+
+.small-note { font-size: 13px; margin: 6px 0 0; }

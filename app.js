@@ -791,7 +791,20 @@ async function saveTodo(form) {
     await batch.commit();
     showToast(shared ? "Zu den gemeinsamen Todos verschoben" : "Zu deinen Todos verschoben");
   } else {
-    await updateDoc(todoDoc(t), data);
+    // Schon erledigt und Energie geändert? Dann auch Tagesenergie, Verlauf und Statistik nachziehen
+    const r = t.doneRef;
+    const uid = state.user.uid;
+    const newEnergy = energyOf({ ...t, ...data });
+    if (r && r.by === uid && newEnergy !== r.energy) {
+      const b = writeBatch(db);
+      b.update(todoDoc(t), { ...data, doneRef: { ...r, energy: newEnergy } });
+      b.update(doc(db, "energyLog", r.energyLog), { energy: newEnergy });
+      b.update(doc(db, "users", uid, "log", r.log), { energy: newEnergy });
+      statsChange(b, r.at, uid, { energyOwn: newEnergy - r.energy });
+      await b.commit();
+    } else {
+      await updateDoc(todoDoc(t), data);
+    }
   }
 }
 

@@ -35,10 +35,19 @@ const DAY = 24 * 60 * 60 * 1000;
 
 // Anspruch pro Raum: verändert alle Intervalle im Raum auf einmal
 const STRICTNESS = {
-  locker: { label: "locker", factor: 1.5 },
-  normal: { label: "normal", factor: 1 },
-  streng: { label: "streng", factor: 0.7 },
+  locker: { label: "locker", factor: 1.5, hint: "alles 1,5× so lange Abstände" },
+  normal: { label: "normal", factor: 1, hint: "Intervalle wie eingetragen" },
+  streng: { label: "streng", factor: 0.7, hint: "alles etwas öfter (0,7× Abstand)" },
 };
+
+// Hinweis im Bearbeiten-Fenster: was gilt gerade wirklich, wenn der Raum nicht „normal“ ist?
+function strictnessNote(t) {
+  const level = state.settings.strictness?.[t.room] || "normal";
+  if (level === "normal" || !t.days) return "";
+  const eff = intervalDays(t); // inkl. Roboter-Intervall, falls eingeschaltet
+  const shown = eff >= 2 ? Math.round(eff) : round1(eff);
+  return `<p class="muted small-note">Anspruch im Raum ist „${STRICTNESS[level].label}“. Gerade gilt daher: alle ${String(shown).replace(".", ",")} Tage.</p>`;
+}
 
 // Anstrengung einer Aufgabe und Energie pro angefangene 10 Minuten
 const EFFORT = { 1: "leicht", 2: "mittel", 3: "schwer" };
@@ -1482,6 +1491,7 @@ function haushaltView() {
               <select data-action="strictness" data-area="${esc(area)}">
                 ${Object.entries(STRICTNESS).map(([k, v]) => `<option value="${k}" ${k === level ? "selected" : ""}>${v.label}</option>`).join("")}
               </select>
+              <span class="muted"> · ${STRICTNESS[level].hint}</span>
             </label>
             <button class="link" data-action="new-task" data-area="${esc(area)}">+ Aufgabe</button>
           </div>` : ""}
@@ -2483,6 +2493,7 @@ function taskSheet() {
           <input name="every" type="number" inputmode="decimal" min="0.1" value="${round1(t.days / unit)}" step="any" required>
           <select name="unit">${unitOpt(1, "Tage")}${unitOpt(7, "Wochen")}${unitOpt(30, "Monate")}</select>
         </div>
+        ${strictnessNote(t)}
         <label>Intervall mit Roboter (leer = gleich)</label>
         <input name="robotDays" type="number" inputmode="decimal" min="0.1" step="any" value="${t.robotDays ? round1(t.robotDays / unit) : ""}" placeholder="gleiche Einheit wie oben">
         <div class="row">

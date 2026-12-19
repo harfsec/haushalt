@@ -368,3 +368,5 @@ nav button { font-size: 10.5px; }
 .along-card { border-left: 5px solid var(--soon); }
 .order-item { touch-action: auto; }
 .order-item.dragging-order { background: var(--energy-soft); border-radius: 10px; }
+
+.small-note { font-size: 13px; margin: 6px 0 0; }

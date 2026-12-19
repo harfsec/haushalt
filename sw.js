@@ -1,6 +1,6 @@
 // Service Worker: speichert die App-Dateien, damit sie schnell und auch offline startet.
 // Strategie: erst aus dem Netz holen (immer aktuell), nur ohne Netz aus dem Speicher.
-const CACHE = "haushalt-v17";
+const CACHE = "haushalt-v18";
 
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
@@ -10,7 +10,8 @@ self.addEventListener("fetch", (e) => {
   // Nur eigene Dateien zwischenspeichern, keine Datenbank-Anfragen
   if (e.request.method !== "GET" || url.origin !== location.origin) return;
   e.respondWith(
-    fetch(e.request)
+    // no-cache: beim Server nachfragen, ob es eine neue Version gibt (sonst hält der Browser bis zu 10 Minuten die alte)
+    fetch(e.request, { cache: "no-cache" })
       .then((res) => {
         const copy = res.clone();
         caches.open(CACHE).then((c) => c.put(e.request, copy));

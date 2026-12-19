@@ -246,6 +246,13 @@ function durationText(min) {
 }
 
 // Fälligkeit eines Todos: „heute“, „morgen“, „überfällig seit 2 Tagen“, „Fr., 20.12.“
+// Uhrzeit, die das Todo heute im Zeitstrahl bekommen hat (nur wenn es keine eigene Uhrzeit hat)
+function plannedTime(todo) {
+  if (!todo.id || todo.dueTime || !isDueToday(todo)) return null;
+  const at = state.plan?.slots?.[`${todo.shared ? "s" : "o"}:${todo.id}`];
+  return at == null ? null : minText(at);
+}
+
 function dueText(todo) {
   if (!todo.dueDate) return "";
   const diff = Math.round((keyToMs(todo.dueDate) - startOfDay(Date.now())) / DAY);
@@ -255,7 +262,8 @@ function dueText(todo) {
   else if (diff === -1) text = "seit gestern fällig";
   else if (diff < 0) text = `seit ${-diff} Tagen fällig`;
   else text = dateText(keyToMs(todo.dueDate));
-  return todo.dueTime ? `${text}, ${todo.dueTime}` : text;
+  const time = todo.dueTime || plannedTime(todo);
+  return time ? `${text}, ${time}` : text;
 }
 // Wann wurde ein Todo zuletzt erledigt? (normale: doneAt, wiederkehrende: lastDoneAt)
 const doneTime = (todo) => (todo.done ? todo.doneAt : todo.lastDoneAt) || 0;
@@ -764,6 +772,13 @@ async function saveTodo(form) {
   if (!data.title) return alert("Bitte einen Titel angeben.");
   if (data.repeatDays && !data.dueDate) data.dueDate = todayKey(); // Wiederholung braucht einen Start
   const t = state.sheet.data;
+  // Uhrzeit kam aus dem Zeitstrahl: Änderungen dort im Tagesplan speichern, nicht als feste Uhrzeit
+  const planned = plannedTime(t);
+  if (planned && data.dueDate === t.dueDate && !data.repeatDays === !t.repeatDays) {
+    const key = `${t.shared ? "s" : "o"}:${t.id}`;
+    if (data.dueTime !== planned) savePlan({ slots: { [key]: data.dueTime ? toMin(data.dueTime) : deleteField() } });
+    data.dueTime = null;
+  }
   const shared = f.get("scope") === "gemeinsam";
   closeSheet(); // sofort schließen, dann speichern
   if (!t.id) {
@@ -2612,7 +2627,8 @@ function todoSheet() {
         <input name="newCategory" placeholder="… oder neue Rubrik eintippen" style="margin-top:6px">
         <div class="row">
           <div><label>Fällig am</label><input name="dueDate" type="date" value="${esc(t.dueDate || "")}"></div>
-          <div><label>Uhrzeit</label><input name="dueTime" type="time" value="${esc(t.dueTime || "")}"></div>
+          <div><label>Uhrzeit</label><input name="dueTime" type="time" value="${esc(t.dueTime || plannedTime(t) || "")}">
+            ${plannedTime(t) ? `<div class="muted small-note">aus dem Zeitstrahl</div>` : ""}</div>
         </div>
         <label>Wiederholen</label>
         <select name="repeatDays">${REPEATS.map(([d, label]) => `<option value="${d}" ${Number(t.repeatDays || 0) === d ? "selected" : ""}>${label}</option>`).join("")}</select>

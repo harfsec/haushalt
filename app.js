@@ -257,6 +257,14 @@ function dueText(todo) {
   else text = dateText(keyToMs(todo.dueDate));
   return todo.dueTime ? `${text}, ${todo.dueTime}` : text;
 }
+// Wann wurde ein Todo zuletzt erledigt? (normale: doneAt, wiederkehrende: lastDoneAt)
+const doneTime = (todo) => (todo.done ? todo.doneAt : todo.lastDoneAt) || 0;
+// Erledigte Todos der letzten 24 Stunden (für „Erledigt“ unten in Heute)
+function recentDone() {
+  const since = Date.now() - DAY;
+  return [...state.todos, ...state.shared].filter((t) => doneTime(t) > since)
+    .sort((a, b) => doneTime(b) - doneTime(a));
+}
 const isDueToday = (todo) => !todo.done && todo.dueDate && todo.dueDate <= todayKey();
 
 const round1 = (x) => Math.round(x * 10) / 10;
@@ -632,9 +640,11 @@ async function completeTodo(todoId) {
   const todoRef = todoDoc(todo);
   batch.set(logRef, { title: todo.title, category: todo.category || null, at: now, minutes: todo.minutes || null, energy });
   batch.set(energyRef, { by: uid, at: now, energy }); // für die gemeinsame Energie-Anzeige, ohne Titel
-  const prev = { done: !!todo.done, doneAt: todo.doneAt || null, dueDate: todo.dueDate || null, doneBy: todo.doneBy || null };
+  const prev = { done: !!todo.done, doneAt: todo.doneAt || null, dueDate: todo.dueDate || null, doneBy: todo.doneBy || null,
+    lastDoneAt: todo.lastDoneAt || null, lastDoneTime: todo.lastDoneTime || null };
   if (todo.repeatDays) {
-    batch.update(todoRef, { dueDate: dayKey(now + todo.repeatDays * DAY) });
+    // lastDoneAt/lastDoneTime: damit es heute noch unter „Erledigt“ und blass im Zeitstrahl steht
+    batch.update(todoRef, { dueDate: dayKey(now + todo.repeatDays * DAY), lastDoneAt: now, lastDoneTime: todo.dueTime || null });
   } else {
     batch.update(todoRef, { done: true, doneAt: now, doneBy: uid });
   }
@@ -1203,7 +1213,25 @@ function todayView() {
     <h2>Todos</h2>
     ${todos.length
       ? `<div class="card">${todos.map((t) => todoRow(t, { showShared: true })).join("")}</div>`
-      : `<div class="card empty">Für heute steht nichts an. <button class="link" data-action="tab" data-tab="meins">Zu den Todos</button></div>`}`;
+      : `<div class="card empty">Für heute steht nichts an. <button class="link" data-action="tab" data-tab="meins">Zu den Todos</button></div>`}
+    ${doneSection()}`;
+}
+
+// Unten in „Heute“: was in den letzten 24 Stunden erledigt wurde, zum Aufklappen
+function doneSection() {
+  const done = recentDone();
+  if (!done.length) return "";
+  return `
+    <button class="link done-toggle" data-action="toggle-done">Erledigt (${done.length}) ${state.showDone ? "▾" : "▸"}</button>
+    ${state.showDone ? `<div class="card done-list">${done.map((t) => `
+      <div class="task done-row">
+        <span class="check on">✓</span>
+        <div class="info" data-action="edit-todo" data-id="${t.id}">
+          <div class="name">${esc(t.title)}</div>
+          <div class="meta">${t.shared ? "👥 · " : ""}erledigt ${minText(new Date(doneTime(t)).getHours() * 60 + new Date(doneTime(t)).getMinutes())}${dayKey(doneTime(t)) !== todayKey() ? " (gestern)" : ""}</div>
+        </div>
+      </div>`).join("")}
+      <p class="muted small-note">Verschwindet hier nach 24 Stunden.</p></div>` : ""}`;
 }
 
 // Nach dem Abhaken: bald fällige Aufgaben im selben Raum gleich mitmachen (höchstens 3, 10 Minuten lang)
@@ -1335,6 +1363,20 @@ function timelineView() {
       <div class="tl-title">${esc(i.title)}</div>
       <div class="tl-meta">${minText(i.start)}–${minText(i.start + i.minutes)} · ${durationText(i.minutes)}${i.energy ? ` · 🔋 ${i.energy}` : ""}</div>
     </div>`).join("");
+  const plan = state.plan || {};
+  const doneBlocks = recentDone().filter((t) => dayKey(doneTime(t)) === todayKey()).map((t) => {
+    const key = `${t.shared ? "s" : "o"}:${t.id}`;
+    const time = t.done ? t.dueTime : t.lastDoneTime;
+    const at = plan.slots?.[key] ?? (time ? toMin(time) : null);
+    if (at == null) return "";
+    const mins = t.minutes || 15;
+    if (at + mins <= top || at >= end) return "";
+    return `
+    <div class="tl-block todo done-block ${mins < 25 ? "short" : ""}" style="top:${y(Math.max(at, top))}px;height:${Math.max(18, (at + mins - Math.max(at, top)) * PX_PER_MIN - 2)}px" data-action="edit-todo" data-id="${t.id}">
+      <div class="tl-title">✓ ${esc(t.title)}</div>
+      <div class="tl-meta">${minText(at)}–${minText(at + mins)} · erledigt</div>
+    </div>`;
+  }).join("");
   const nowLine = now >= top && now <= end ? `<div class="tl-now" style="top:${y(now)}px"></div>` : "";
 
   const doneBtn = (i) => i.kind === "slot"
@@ -1362,7 +1404,7 @@ function timelineView() {
           <b>${esc(i.title)}</b><span class="muted">${durationText(i.minutes)}${i.energy ? ` · 🔋 ${i.energy}` : ""}</span></div>`).join("")}
       </div>` : ""}
     ${earlyBtn}
-    <div class="card timeline" style="height:${height + 20}px">${hours.join("")}${blocks}${nowLine}</div>`;
+    <div class="card timeline" style="height:${height + 20}px">${hours.join("")}${doneBlocks}${blocks}${nowLine}</div>`;
 }
 
 // Antippen eines Blocks: Uhrzeit setzen, aus dem Plan nehmen, erledigen
@@ -2691,6 +2733,7 @@ document.addEventListener("click", (e) => {
     state.openAreas.has(r) ? state.openAreas.delete(r) : state.openAreas.add(r);
     render();
   }
+  if (a === "toggle-done") { state.showDone = !state.showDone; render(); return; }
   if (a === "toggle-week") { state.showWeek = !state.showWeek; render(); }
   if (a === "level") setEnergyLevel(Number(el.dataset.value));
   if (a === "change-level") {

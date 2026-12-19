@@ -372,3 +372,8 @@ nav button { font-size: 10.5px; }
 .small-note { font-size: 13px; margin: 6px 0 0; }
 .check-chips .chip.now { border: 2px dashed var(--text); font-weight: 600; }
 .tl-early { display: block; margin: 8px 0 6px; }
+.tl-block.done-block { opacity: .4; }
+.tl-block.done-block .tl-title { text-decoration: line-through; }
+.done-toggle { display: block; margin: 16px 0 8px; }
+.done-row .name { text-decoration: line-through; color: var(--muted); }
+.done-row .check.on { display: inline-flex; align-items: center; justify-content: center; opacity: .5; }

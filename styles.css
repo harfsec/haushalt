@@ -379,3 +379,7 @@ nav button { font-size: 10.5px; }
 .done-row .check.on { display: inline-flex; align-items: center; justify-content: center; opacity: .5; }
 .dur { display: flex; gap: 8px; }
 .dur select { flex: 1; }
+.day-nav { display: flex; align-items: center; gap: 6px; }
+.day-nav h1 { flex: 1; text-align: center; margin: 0; }
+.day-nav .link { font-size: 28px; padding: 0 12px; line-height: 1; }
+.day-nav .link:disabled { opacity: .25; }

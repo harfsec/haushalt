@@ -725,6 +725,7 @@ async function saveTask(form) {
   closeSheet();
   if (id) {
     await updateDoc(doc(db, "tasks", id), data);
+    pushDownPlan({ [`t:${id}`]: { minutes: data.minutes } });
   } else {
     await addDoc(collection(db, "tasks"), { ...data, robotTask: false, lastDoneAt: Date.now(), lastDoneBy: null });
   }
@@ -774,10 +775,21 @@ async function saveTodo(form) {
   const t = state.sheet.data;
   // Uhrzeit kam aus dem Zeitstrahl: Änderungen dort im Tagesplan speichern, nicht als feste Uhrzeit
   const planned = plannedTime(t);
+  const key = t.id ? `${t.shared ? "s" : "o"}:${t.id}` : null;
+  let planStart; // neue Startzeit im Tagesplan, falls im Fenster geändert
   if (planned && data.dueDate === t.dueDate && !data.repeatDays === !t.repeatDays) {
-    const key = `${t.shared ? "s" : "o"}:${t.id}`;
-    if (data.dueTime !== planned) savePlan({ slots: { [key]: data.dueTime ? toMin(data.dueTime) : deleteField() } });
+    if (data.dueTime !== planned) {
+      planStart = data.dueTime ? toMin(data.dueTime) : null;
+      await savePlan({ slots: { [key]: data.dueTime ? toMin(data.dueTime) : deleteField() } });
+    }
     data.dueTime = null;
+  }
+  // Länger geworden oder verschoben? Dann rutscht im Zeitstrahl alles Spätere nach hinten
+  if (key && isDueToday({ ...t, ...data }) && !(t.shared && f.get("scope") !== "gemeinsam") && !(!t.shared && f.get("scope") === "gemeinsam")) {
+    const o = { minutes: data.minutes || 15 };
+    if (planStart !== undefined) o.start = planStart;
+    if (data.dueTime) o.start = toMin(data.dueTime), o.fixed = toMin(data.dueTime);
+    setTimeout(() => pushDownPlan({ [key]: o }), 0);
   }
   const shared = f.get("scope") === "gemeinsam";
   closeSheet(); // sofort schließen, dann speichern
@@ -1510,6 +1522,32 @@ function openOrder() {
     .sort((a, b) => a.start - b.start).map((i) => i.key);
   state.sheet = { type: "order", order };
   render();
+}
+
+// Nach einer Änderung (z. B. längere Dauer): was sich überschneidet, rutscht nach hinten.
+// Feste Termine bleiben stehen, nichts wird nach vorne gezogen. override: {key: {minutes, start}}
+async function pushDownPlan(override = {}) {
+  const now = nowMin();
+  const items = dayItems().map((i) => ({ ...i, ...(override[i.key] || {}) }))
+    .filter((i) => i.start != null && i.start + i.minutes > now)
+    .sort((a, b) => a.start - b.start || isAnchor(b) - isAnchor(a));
+  const anchors = items.filter(isAnchor).map((i) => [i.start, i.start + i.minutes]);
+  const slots = {};
+  let prevEnd = -Infinity;
+  for (const it of items) {
+    let s = it.start;
+    if (!isAnchor(it) && s < prevEnd) {
+      s = prevEnd + GAP_MIN;
+      // nicht in einen festen Termin hineinschieben
+      for (const [a, b] of anchors) if (s < b && s + it.minutes > a) s = b + GAP_MIN;
+      slots[it.key] = s;
+    }
+    prevEnd = Math.max(prevEnd, s + it.minutes);
+  }
+  if (Object.keys(slots).length) {
+    await savePlan({ slots });
+    showToast("Die Zeiten danach sind nach hinten gerutscht");
+  }
 }
 
 async function saveOrder() {

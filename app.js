@@ -641,12 +641,14 @@ async function completeTodo(todoId) {
   batch.set(logRef, { title: todo.title, category: todo.category || null, at: now, minutes: todo.minutes || null, energy });
   batch.set(energyRef, { by: uid, at: now, energy }); // für die gemeinsame Energie-Anzeige, ohne Titel
   const prev = { done: !!todo.done, doneAt: todo.doneAt || null, dueDate: todo.dueDate || null, doneBy: todo.doneBy || null,
-    lastDoneAt: todo.lastDoneAt || null, lastDoneTime: todo.lastDoneTime || null };
+    lastDoneAt: todo.lastDoneAt || null, lastDoneTime: todo.lastDoneTime || null, doneRef: todo.doneRef || null };
+  // doneRef: damit man es später in den Details wieder zurückholen kann (inkl. Energie)
+  const doneRef = { log: logRef.id, energyLog: energyRef.id, by: uid, at: now, energy, prevDue: todo.dueDate || null };
   if (todo.repeatDays) {
     // lastDoneAt/lastDoneTime: damit es heute noch unter „Erledigt“ und blass im Zeitstrahl steht
-    batch.update(todoRef, { dueDate: dayKey(now + todo.repeatDays * DAY), lastDoneAt: now, lastDoneTime: todo.dueTime || null });
+    batch.update(todoRef, { dueDate: dayKey(now + todo.repeatDays * DAY), lastDoneAt: now, lastDoneTime: todo.dueTime || null, doneRef });
   } else {
-    batch.update(todoRef, { done: true, doneAt: now, doneBy: uid });
+    batch.update(todoRef, { done: true, doneAt: now, doneBy: uid, doneRef });
   }
   const values = { energyOwn: energy, count: 1 }; // nur Zahlen, ohne Titel
   statsChange(batch, now, uid, values);
@@ -660,6 +662,27 @@ async function completeTodo(todoId) {
     await b.commit();
   };
   showToast(`${todo.title} erledigt · 🔋 ${energy}`, "Rückgängig", undoLast);
+}
+
+// „Doch nicht erledigt“: Todo zurückholen. Wer es abgehakt hat, bekommt auch Energie und Statistik zurück.
+async function reopenTodo(todoId) {
+  const todo = findTodo(todoId);
+  if (!todo) return;
+  const uid = state.user.uid;
+  const r = todo.doneRef;
+  const batch = writeBatch(db);
+  if (r && r.by === uid) {
+    batch.delete(doc(db, "users", uid, "log", r.log));
+    batch.delete(doc(db, "energyLog", r.energyLog));
+    statsChange(batch, r.at, uid, { energyOwn: r.energy, count: 1 }, -1);
+  }
+  if (todo.repeatDays) {
+    batch.update(todoDoc(todo), { dueDate: r?.prevDue || todayKey(), lastDoneAt: null, lastDoneTime: null, doneRef: null });
+  } else {
+    batch.update(todoDoc(todo), { done: false, doneAt: null, doneBy: null, doneRef: null });
+  }
+  await batch.commit();
+  showToast(`${todo.title} ist wieder offen`);
 }
 
 async function undoLast() {
@@ -2602,7 +2625,8 @@ function todoSheet() {
         <label>Notizen</label>
         <textarea name="notes" rows="4">${esc(t.notes || "")}</textarea>
         <button class="btn">Speichern</button>
-        ${t.id ? `<button type="button" class="btn energy" data-action="todo-done-sheet" data-id="${t.id}">Erledigt</button>` : ""}
+        ${t.id && !t.done ? `<button type="button" class="btn energy" data-action="todo-done-sheet" data-id="${t.id}">Erledigt</button>` : ""}
+        ${t.id && (t.done || (t.repeatDays && t.lastDoneAt)) ? `<button type="button" class="btn secondary" data-action="todo-reopen" data-id="${t.id}">↩ Doch nicht erledigt</button>` : ""}
         ${t.id ? `<button type="button" class="btn danger" data-action="delete-todo">Löschen</button>` : ""}
         <button type="button" class="btn secondary" data-action="close">Abbrechen</button>
       </form>
@@ -2655,6 +2679,7 @@ document.addEventListener("click", (e) => {
     const id = el.dataset.id;
     setTimeout(() => (a === "done" ? completeTask(id) : completeTodo(id)), 450);
   }
+  if (a === "todo-reopen") { closeSheet(); reopenTodo(el.dataset.id); }
   if (a === "todo-done-sheet") { completeTodo(el.dataset.id); closeSheet(); }
   if (a === "edit-task") { state.sheet = { type: "task", data: { ...state.tasks.find((t) => t.id === el.dataset.id) } }; render(); }
   if (a === "new-task") {

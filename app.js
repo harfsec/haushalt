@@ -1319,9 +1319,10 @@ function timelineView() {
   const y = (min) => (min - top) * PX_PER_MIN;
   const hours = [];
   for (let h = Math.ceil(top / 60); h * 60 <= end; h++) hours.push(`<div class="tl-hour" style="top:${y(h * 60)}px"><span>${String(h).padStart(2, "0")}</span></div>`);
+  // Hat etwas vor dem sichtbaren Bereich angefangen, wird nur der sichtbare Rest gezeichnet
   const blocks = planned.filter((i) => i.start + i.minutes > top && i.start < end).map((i) => `
     <div class="tl-block ${i.kind} ${i.minutes < 25 ? "short" : ""} ${i.start + i.minutes <= now ? "past" : ""} ${next && next.key === i.key ? "next" : ""}"
-         style="top:${y(Math.max(i.start, top))}px;height:${Math.max(18, i.minutes * PX_PER_MIN - 2)}px" data-action="plan-item" data-key="${esc(i.key)}">
+         style="top:${y(Math.max(i.start, top))}px;height:${Math.max(18, (i.start + i.minutes - Math.max(i.start, top)) * PX_PER_MIN - 2)}px" data-action="plan-item" data-key="${esc(i.key)}">
       <div class="tl-title">${esc(i.title)}</div>
       <div class="tl-meta">${minText(i.start)}–${minText(i.start + i.minutes)} · ${durationText(i.minutes)}${i.energy ? ` · 🔋 ${i.energy}` : ""}</div>
     </div>`).join("");

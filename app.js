@@ -2561,6 +2561,19 @@ function effortSelect(value) {
   </select>`;
 }
 
+// Dauer wie in der Timer-App: Stunden und Minuten (auf dem iPhone als Drehrad).
+// Das versteckte Feld „minutes“ enthält die Summe, damit das Speichern gleich bleibt.
+function durationPicker(min) {
+  const total = Number(min) || 0;
+  const h = Math.min(12, Math.floor(total / 60)), m = total % 60;
+  const opts = (n, cur, unit) => Array.from({ length: n }, (_, i) => `<option value="${i}" ${i === cur ? "selected" : ""}>${i} ${unit}</option>`).join("");
+  return `<div class="dur">
+      <select name="durH" aria-label="Stunden">${opts(13, h, "Std")}</select>
+      <select name="durM" aria-label="Minuten">${opts(60, m, "Min")}</select>
+      <input type="hidden" name="minutes" value="${total || ""}">
+    </div>`;
+}
+
 // Bearbeiten-Fenster für Haushaltsaufgaben (auch für neue)
 function taskSheet() {
   const t = state.sheet.data;
@@ -2583,8 +2596,8 @@ function taskSheet() {
         </select>
         <input name="newRoom" placeholder="… oder neuen Bereich eintippen" style="margin-top:6px">
         <label class="check-label"><input type="checkbox" name="asRoutine"> neuer Bereich ist eine Routine (kein Raum)</label>
-        <label>Dauer in Minuten (bestimmt die Punkte)</label>
-        <input name="minutes" type="number" inputmode="numeric" min="1" value="${t.minutes}" required>
+        <label>Dauer (bestimmt die Punkte)</label>
+        ${durationPicker(t.minutes)}
         <label>Intervall</label>
         <div class="row">
           <input name="every" type="number" inputmode="decimal" min="0.1" value="${round1(t.days / unit)}" step="any" required>
@@ -2632,10 +2645,9 @@ function todoSheet() {
         </div>
         <label>Wiederholen</label>
         <select name="repeatDays">${REPEATS.map(([d, label]) => `<option value="${d}" ${Number(t.repeatDays || 0) === d ? "selected" : ""}>${label}</option>`).join("")}</select>
-        <div class="row">
-          <div><label>Dauer (min)</label><input name="minutes" type="number" inputmode="numeric" min="1" value="${t.minutes || ""}" placeholder="10"></div>
-          <div><label>Anstrengung</label>${effortSelect(t.effort)}</div>
-        </div>
+        <label>Dauer</label>
+        ${durationPicker(t.minutes)}
+        <label>Anstrengung</label>${effortSelect(t.effort)}
         <label>Energie 🔋 (leer = automatisch)</label>
         <input name="energy" type="number" inputmode="numeric" min="1" value="${t.energy || ""}" placeholder="automatisch: ${energyOf({ ...t, energy: null })}">
         <label>Notizen</label>
@@ -2819,7 +2831,12 @@ document.addEventListener("input", (e) => {
     if (btn) { btn.textContent = `${n} Todo${n === 1 ? "" : "s"} übernehmen`; btn.disabled = !n; }
     form.querySelectorAll(".ai-row").forEach((row, i) => row.classList.toggle("off", !state.sheet.todos[i]?.use));
   }
-  if (!form || !["task", "todo"].includes(form.id) || !["minutes", "effort"].includes(e.target.name)) return;
+  // Drehrad Stunden/Minuten: Summe ins versteckte Feld schreiben
+  if (form && ["durH", "durM"].includes(e.target.name)) {
+    const total = Number(form.elements.durH.value) * 60 + Number(form.elements.durM.value);
+    form.elements.minutes.value = total || "";
+  }
+  if (!form || !["task", "todo"].includes(form.id) || !["minutes", "effort", "durH", "durM"].includes(e.target.name)) return;
   const f = new FormData(form);
   const auto = energyOf({ minutes: Number(f.get("minutes")) || null, effort: Number(f.get("effort")) || null });
   form.elements.energy.placeholder = `automatisch: ${auto}`;

@@ -377,3 +377,5 @@ nav button { font-size: 10.5px; }
 .done-toggle { display: block; margin: 16px 0 8px; }
 .done-row .name { text-decoration: line-through; color: var(--muted); }
 .done-row .check.on { display: inline-flex; align-items: center; justify-content: center; opacity: .5; }
+.dur { display: flex; gap: 8px; }
+.dur select { flex: 1; }

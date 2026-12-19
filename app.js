@@ -579,6 +579,9 @@ async function completeTask(taskId) {
   const xp = xpFor(task, uid);
   const values = { points: pts, xp, energyHousehold: energy, count: 1, minutes: task.minutes };
 
+  // Für „Wo du schon mal da bist …“ unter Heute
+  state.alongRoom = { room: task.room, at: now };
+
   const batch = writeBatch(db);
   const ref = doc(collection(db, "completions"));
   batch.set(ref, {
@@ -867,7 +870,7 @@ function render() {
     einkauf: einkaufView, verlauf: historyView, einstellungen: settingsView };
   const sheets = { task: taskSheet, todo: todoSheet, slot: slotSheet, slotEnd: slotEndSheet,
     reset: resetSheet, profile: profileSheet, ai: aiSheet, aiDump: aiDumpSheet, check: checkSheet,
-    shopItem: shopItemSheet, shopCat: shopCatSheet, plan: planSheet };
+    shopItem: shopItemSheet, shopCat: shopCatSheet, plan: planSheet, order: orderSheet };
   // Das Fenster (.sheet-bg) scrollt selbst – Position merken, damit es beim Neuzeichnen nicht nach oben springt
   const sheetScroll = document.querySelector(".sheet-bg")?.scrollTop || 0;
   app.innerHTML = headerView() + views[state.tab]() + navView() + (state.sheet ? sheets[state.sheet.type]() : "");
@@ -1154,7 +1157,7 @@ function slotTaskList(slot) {
 // „Heute“: alles Fällige aus dem Haushalt und meine Todos für heute, ohne Obergrenze
 function todayView() {
   const due = visibleTasks()
-    .filter((t) => status(freshness(t)) !== "fresh")
+    .filter((t) => status(freshness(t)) === "due") // nur, was wirklich dran ist
     .sort((a, b) => freshness(a) - freshness(b));
   const todos = [...state.todos, ...state.shared].filter(isDueToday)
     .sort((a, b) => (a.dueDate + (a.dueTime || "")).localeCompare(b.dueDate + (b.dueTime || "")));
@@ -1182,10 +1185,27 @@ function todayView() {
     ${due.length
       ? `<div class="card">${due.map((t) => taskRow(t, { showArea: true })).join("")}</div>`
       : `<div class="card empty">Alles im grünen Bereich.</div>`}
+    ${alongCard()}
     <h2>Todos</h2>
     ${todos.length
       ? `<div class="card">${todos.map((t) => todoRow(t, { showShared: true })).join("")}</div>`
       : `<div class="card empty">Für heute steht nichts an. <button class="link" data-action="tab" data-tab="meins">Zu den Todos</button></div>`}`;
+}
+
+// Nach dem Abhaken: bald fällige Aufgaben im selben Raum gleich mitmachen (höchstens 3, 10 Minuten lang)
+function alongCard() {
+  const a = state.alongRoom;
+  if (!a || Date.now() - a.at > 10 * 60 * 1000) return "";
+  const soon = visibleTasks().filter((t) => t.room === a.room && status(freshness(t)) === "soon")
+    .sort((x, y) => freshness(x) - freshness(y)).slice(0, 3);
+  if (!soon.length) return "";
+  return `
+    <div class="card along-card">
+      <div class="row-between"><b>Wo du schon mal dabei bist · ${esc(a.room)}</b>
+        <button class="link" data-action="along-close" aria-label="Ausblenden">✕</button></div>
+      <p class="muted small-note">Das ist bald dran und passt gerade gut dazu:</p>
+      ${soon.map((t) => taskRow(t)).join("")}
+    </div>`;
 }
 
 // Umschalter oben in „Heute“
@@ -1314,6 +1334,8 @@ function timelineView() {
       </div>` : `<div class="card empty">Für heute ist nichts mehr offen. Genieß es.</div>`}
     <div class="row-between tl-sum"><span class="muted">Geplant ${durationText(plannedMin)} · frei ${durationText(freeMin)}</span>
       ${loose.length ? `<button class="btn small ai-btn" data-action="plan-suggest">✨ Tag vorschlagen</button>` : ""}</div>
+    ${planned.filter((i) => i.start + i.minutes > now).length > 1
+      ? `<button class="btn secondary" data-action="plan-order">⠿ Reihenfolge ändern</button>` : ""}
     ${loose.length ? `
       <h2>Noch ohne Uhrzeit <span class="muted">${loose.length}</span></h2>
       <div class="card tl-loose">${loose.map((i) => `
@@ -1343,6 +1365,86 @@ function planSheet() {
       </form>
     </div>`;
 }
+
+// Reihenfolge ändern: Geplantes als Liste, mit dem Griff ziehen, Uhrzeiten werden neu berechnet.
+// Feste Termine (Todo mit Uhrzeit, Putzslot) bleiben, wo sie sind.
+const isAnchor = (i) => i.fixed != null && state.plan?.slots?.[i.key] == null;
+
+function orderSheet() {
+  const items = dayItems();
+  const byKey = Object.fromEntries(items.map((i) => [i.key, i]));
+  const anchors = items.filter((i) => i.start != null && isAnchor(i));
+  return `
+    <div class="sheet-bg" data-action="close">
+      <div class="sheet">
+        ${sheetTop("Reihenfolge ändern")}
+        <p class="muted">Zieh die Aufgaben am Griff ⠿ in die Reihenfolge, in der du sie machen willst. Die Uhrzeiten rechnet die App danach neu aus.</p>
+        <div class="card order-list">${state.sheet.order.map((k) => byKey[k] ? `
+          <div class="task order-item" data-key="${esc(k)}">
+            <div class="info"><div class="name">${esc(byKey[k].title)}</div><div class="meta">${durationText(byKey[k].minutes)}</div></div>
+            <span class="drag-handle" data-order-drag aria-label="Verschieben">⠿</span>
+          </div>` : "").join("")}</div>
+        ${anchors.length ? `<p class="muted small-note">Feste Termine bleiben: ${anchors.map((i) => `${esc(i.title)} um ${minText(i.start)}`).join(", ")}</p>` : ""}
+        <button class="btn" data-action="order-save">Übernehmen</button>
+        <button type="button" class="btn secondary" data-action="close">Abbrechen</button>
+      </div>
+    </div>`;
+}
+
+function openOrder() {
+  const now = nowMin();
+  const order = dayItems().filter((i) => i.start != null && i.start + i.minutes > now && !isAnchor(i))
+    .sort((a, b) => a.start - b.start).map((i) => i.key);
+  state.sheet = { type: "order", order };
+  render();
+}
+
+async function saveOrder() {
+  const items = dayItems();
+  const byKey = Object.fromEntries(items.map((i) => [i.key, i]));
+  const order = state.sheet.order.filter((k) => byKey[k]);
+  const anchors = items.filter((i) => i.start != null && isAnchor(i)).map((i) => [i.start, i.start + i.minutes]);
+  // Start: frühestens jetzt, sonst der bisher früheste Beginn
+  let t = Math.max(Math.ceil(nowMin() / 5) * 5, Math.min(...order.map((k) => byKey[k].start ?? Infinity)));
+  if (!Number.isFinite(t)) t = Math.ceil(nowMin() / 5) * 5;
+  const slots = { ...(state.plan?.slots || {}) };
+  for (const k of order) {
+    const it = byKey[k];
+    // an festen Terminen vorbeischieben
+    for (const [a, b] of [...anchors].sort((x, y) => x[0] - y[0])) {
+      if (t < b && t + it.minutes > a) t = b + GAP_MIN;
+    }
+    slots[k] = t;
+    t += it.minutes + GAP_MIN;
+  }
+  closeSheet();
+  await savePlan({ slots });
+  showToast("Neue Reihenfolge übernommen");
+}
+
+// Ziehen in der Reihenfolge-Liste
+let orderDrag = null;
+document.addEventListener("pointerdown", (e) => {
+  const handle = e.target.closest?.("[data-order-drag]");
+  if (!handle) return;
+  e.preventDefault();
+  orderDrag = handle.closest(".order-item");
+  orderDrag.classList.add("dragging-order");
+});
+document.addEventListener("pointermove", (e) => {
+  if (!orderDrag) return;
+  e.preventDefault();
+  const list = orderDrag.parentElement;
+  const rows = [...list.querySelectorAll(".order-item")].filter((r) => r !== orderDrag);
+  const after = rows.find((r) => e.clientY < r.getBoundingClientRect().top + r.offsetHeight / 2);
+  if (after) list.insertBefore(orderDrag, after); else list.appendChild(orderDrag);
+}, { passive: false });
+document.addEventListener("pointerup", () => {
+  if (!orderDrag) return;
+  orderDrag.classList.remove("dragging-order");
+  state.sheet.order = [...orderDrag.parentElement.querySelectorAll(".order-item")].map((r) => r.dataset.key);
+  orderDrag = null;
+});
 
 // Erledigt aus dem Zeitstrahl heraus
 function completePlanItem(key) {
@@ -2498,6 +2600,9 @@ document.addEventListener("click", (e) => {
   if (a === "todo-scope") { state.todoScope = el.dataset.scope; render(); }
   if (a === "heute-view") { state.heuteView = el.dataset.view; localStorage.setItem("heuteView", el.dataset.view); render(); }
   if (a === "plan-suggest") suggestDay();
+  if (a === "plan-order") openOrder();
+  if (a === "order-save") saveOrder();
+  if (a === "along-close") { state.alongRoom = null; render(); }
   if (a === "plan-item") { state.sheet = { type: "plan", key: el.dataset.key }; render(); }
   if (a === "plan-done") { if (state.sheet) closeSheet(); completePlanItem(el.dataset.key); }
   if (a === "plan-unset") { closeSheet(); savePlan({ slots: { [el.dataset.key]: deleteField() } }); }

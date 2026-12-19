@@ -1398,7 +1398,75 @@ async function suggestDay() {
     : "Heute passt nichts mehr rein, und das ist okay.");
 }
 
+// Blättern im Zeitstrahl: ‹ Heute · Morgen › (bis 7 Tage voraus)
+const TL_MAX_DAYS = 7;
+function dayNav() {
+  const d = state.tlDay || 0;
+  const ms = startOfDay(Date.now()) + d * DAY + DAY / 2; // Mittag, damit Zeitumstellung nicht stört
+  const title = d === 0 ? "Heute" : d === 1 ? "Morgen" : dateText(ms, { weekday: "short", day: "numeric", month: "numeric" });
+  return `
+    <div class="day-nav">
+      <button class="link" data-action="tl-day" data-step="-1" ${d === 0 ? "disabled" : ""} aria-label="Tag zurück">‹</button>
+      <h1>${esc(title)}</h1>
+      <button class="link" data-action="tl-day" data-step="1" ${d >= TL_MAX_DAYS ? "disabled" : ""} aria-label="Tag vor">›</button>
+    </div>`;
+}
+
+// Putzslot an einem bestimmten Tag (Standardtermin oder für diese Woche verschoben)
+function slotOnDay(dayMs) {
+  const slot = { ...DEFAULT_SLOT, ...(state.settings.slot || {}) };
+  const week = startOfWeek(dayMs);
+  const override = state.settings.slotOverrides?.[dayKey(week)];
+  let at = override;
+  if (!at) {
+    const [h, m] = slot.time.split(":").map(Number);
+    const d = new Date(week);
+    d.setDate(d.getDate() + Number(slot.weekday));
+    d.setHours(h, m, 0, 0);
+    at = d.getTime();
+  }
+  if (dayKey(at) !== dayKey(dayMs)) return null;
+  const d = new Date(at);
+  return { start: d.getHours() * 60 + d.getMinutes(), minutes: slot.minutes };
+}
+
+// Ein späterer Tag: nur anzeigen, was schon feststeht (Todos mit diesem Datum, Putzslot).
+// Kein „Tag vorschlagen“, keine Reihenfolge, damit Vorausplanen nicht zur Beschäftigung wird.
+function futureTimelineView() {
+  const { start, end } = myDay();
+  const dayMs = startOfDay(Date.now()) + state.tlDay * DAY + DAY / 2;
+  const key = dayKey(dayMs);
+  const todos = [...state.todos, ...state.shared].filter((t) => !t.done && t.dueDate === key);
+  const timed = todos.filter((t) => t.dueTime).map((t) => ({ id: t.id, title: t.title, kind: "todo",
+    start: toMin(t.dueTime), minutes: t.minutes || 15, energy: energyOf(t), sub: t.shared ? "👥 gemeinsam" : "" }));
+  const slot = slotOnDay(dayMs);
+  if (slot) timed.push({ title: "🧹 Putzslot", kind: "slot", start: slot.start, minutes: slot.minutes, energy: 0 });
+  const loose = todos.filter((t) => !t.dueTime);
+  const y = (min) => (min - start) * PX_PER_MIN;
+  const hours = [];
+  for (let h = Math.ceil(start / 60); h * 60 <= end; h++) hours.push(`<div class="tl-hour" style="top:${y(h * 60)}px"><span>${String(h).padStart(2, "0")}</span></div>`);
+  const blocks = timed.filter((i) => i.start + i.minutes > start && i.start < end).map((i) => `
+    <div class="tl-block ${i.kind} ${i.minutes < 25 ? "short" : ""}" style="top:${y(Math.max(i.start, start))}px;height:${Math.max(18, (i.start + i.minutes - Math.max(i.start, start)) * PX_PER_MIN - 2)}px"
+         ${i.id ? `data-action="edit-todo" data-id="${i.id}"` : ""}>
+      <div class="tl-title">${esc(i.title)}</div>
+      <div class="tl-meta">${minText(i.start)}–${minText(i.start + i.minutes)} · ${durationText(i.minutes)}${i.energy ? ` · 🔋 ${i.energy}` : ""}</div>
+    </div>`).join("");
+  const need = todos.reduce((s, t) => s + energyOf(t), 0);
+  return `
+    ${dayNav()}
+    ${heuteSwitch()}
+    <div class="muted tl-sum">${todos.length ? `${todos.length} Todo${todos.length === 1 ? "" : "s"} · 🔋 ${need}.` : "Noch nichts eingetragen."} Planen kannst du den Tag, wenn er da ist.</div>
+    ${loose.length ? `
+      <h2>Ohne Uhrzeit <span class="muted">${loose.length}</span></h2>
+      <div class="card tl-loose">${loose.map((t) => `
+        <div class="tl-chip todo" data-action="edit-todo" data-id="${t.id}">
+          <b>${esc(t.title)}</b><span class="muted">${durationText(t.minutes || 15)} · 🔋 ${energyOf(t)}</span></div>`).join("")}
+      </div>` : ""}
+    <div class="card timeline" style="height:${(end - start) * PX_PER_MIN + 20}px">${hours.join("")}${blocks}</div>`;
+}
+
 function timelineView() {
+  if (state.tlDay > 0) return futureTimelineView();
   const items = dayItems();
   const { start, end } = myDay();
   const now = nowMin();
@@ -1447,7 +1515,7 @@ function timelineView() {
     : `<button class="btn" data-action="plan-done" data-key="${esc(i.key)}">✓ Erledigt</button>`;
 
   return `
-    <h1>Heute</h1>
+    ${dayNav()}
     ${heuteSwitch()}
     ${next ? `
       <div class="card now-card">
@@ -1832,8 +1900,15 @@ function cleanupShopping() {
   if (old.length) inChunks(old, (b, i) => b.delete(doc(db, "shopping", i.id))).catch(console.error);
 }
 
+// Verschieben mit „Rückgängig“ (falls aus Versehen gezogen; die alte Rubrik kommt mit dem Artikel zurück)
 async function moveShopping(id, cat) {
+  const item = state.shopping.find((i) => i.id === id);
+  const before = item?.category || null;
   await updateDoc(doc(db, "shopping", id), { category: cat === NO_CAT ? null : cat });
+  if (item) {
+    state.lastAction = () => updateDoc(doc(db, "shopping", id), { category: before });
+    showToast(`${item.name} → ${cat}`, "Rückgängig", undoLast);
+  }
 }
 
 // Artikel antippen: Name ändern, Kategorie wählen, löschen
@@ -2772,7 +2847,7 @@ document.addEventListener("click", (e) => {
     render();
   }
   if (a === "todo-scope") { state.todoScope = el.dataset.scope; render(); }
-  if (a === "heute-view") { state.heuteView = el.dataset.view; localStorage.setItem("heuteView", el.dataset.view); render(); }
+  if (a === "heute-view") { state.tlDay = 0; state.heuteView = el.dataset.view; localStorage.setItem("heuteView", el.dataset.view); render(); }
   if (a === "plan-suggest") suggestDay();
   if (a === "plan-order") openOrder();
   if (a === "order-save") saveOrder();
@@ -2788,6 +2863,7 @@ document.addEventListener("click", (e) => {
   if (a === "shop-cat-edit") { state.sheet = { type: "shopCat", cat: el.dataset.cat }; render(); }
   if (a === "shop-cat-del") deleteShopCat();
   if (a === "shop-clear") clearShopping();
+  if (a === "tl-day") { state.tlDay = Math.max(0, Math.min(TL_MAX_DAYS, (state.tlDay || 0) + Number(el.dataset.step))); render(); return; }
   if (a === "tl-early") { state.tlEarly = !state.tlEarly; render(); return; }
   if (a === "check-open-sheet") { state.sheet = { type: "check", areas: {}, tasks: {}, open: [] }; render(); }
   if (a === "check-area") {
@@ -2944,7 +3020,9 @@ document.addEventListener("submit", async (e) => {
     const id = state.sheet.id;
     closeSheet();
     const cat = f.get("category");
-    await updateDoc(doc(db, "shopping", id), { name: f.get("name").trim(), category: cat === NO_CAT ? null : cat });
+    const item = state.shopping.find((i) => i.id === id);
+    await updateDoc(doc(db, "shopping", id), { name: f.get("name").trim() });
+    if (item && cat !== (item.category || NO_CAT)) await moveShopping(id, cat);
   }
   if (form.id === "shopCat") saveShopCat(form);
   if (form.id === "plan") {

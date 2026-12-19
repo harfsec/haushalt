@@ -17,7 +17,7 @@ import {
   initializeApp, getAuth, onAuthStateChanged, signInWithEmailAndPassword,
   createUserWithEmailAndPassword, signOut, setPersistence, browserLocalPersistence,
   initializeFirestore, persistentLocalCache, collection, doc, onSnapshot, query, where,
-  addDoc, setDoc, updateDoc, deleteDoc, writeBatch, runTransaction, getDocs, increment,
+  addDoc, setDoc, updateDoc, deleteDoc, writeBatch, runTransaction, getDocs, increment, deleteField,
 } from "./vendor/firebase.js";
 import { firebaseConfig } from "./firebase-config.js";
 import { CATALOG, ROUTINES, OUTSIDE, NEW_IN_V2 } from "./catalog.js";
@@ -102,6 +102,9 @@ const state = {
   aiBusy: false,          // KI sortiert gerade
   shared: [],             // gemeinsame Todos (beide dürfen alles)
   shopping: [],           // gemeinsame Einkaufsliste
+  shopBusy: false,        // KI sortiert gerade Einkaufsartikel
+  plan: null,             // mein Tagesplan für heute (Uhrzeiten auf dem Zeitstrahl)
+  heuteView: localStorage.getItem("heuteView") || "liste",
   todoScope: "meine",     // Todos-Bereich: "meine" oder "gemeinsam"
   dumpText: "",           // was gerade im Gedanken-Feld steht (bleibt beim Neuzeichnen erhalten)
   sheet: null,            // offenes Fenster: { type: "task" | "todo" | "slot", data }
@@ -420,6 +423,12 @@ onAuthStateChanged(auth, (user) => {
     render();
   }, showDbError));
 
+  // Mein Tagesplan für heute (privat)
+  unsubscribers.push(onSnapshot(doc(db, "users", user.uid, "plan", todayKey()), (snap) => {
+    state.plan = snap.exists() ? snap.data() : {};
+    render();
+  }, showDbError));
+
   // Gemeinsame Todos und Einkaufsliste – beide lesen und schreiben
   unsubscribers.push(onSnapshot(collection(db, "sharedTodos"), (snap) => {
     state.shared = snap.docs.map((d) => ({ id: d.id, ...d.data(), shared: true }));
@@ -427,6 +436,7 @@ onAuthStateChanged(auth, (user) => {
   }, showDbError));
   unsubscribers.push(onSnapshot(collection(db, "shopping"), (snap) => {
     state.shopping = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    cleanupShopping();
     render();
   }, showDbError));
 
@@ -709,9 +719,20 @@ async function saveTodo(form) {
   if (!data.title) return alert("Bitte einen Titel angeben.");
   if (data.repeatDays && !data.dueDate) data.dueDate = todayKey(); // Wiederholung braucht einen Start
   const t = state.sheet.data;
+  const shared = f.get("scope") === "gemeinsam";
   closeSheet(); // sofort schließen, dann speichern
-  if (t.id) await updateDoc(todoDoc(t), data);
-  else await addDoc(todoCol(t.shared), { ...data, done: false, createdAt: Date.now(), createdBy: state.user.uid });
+  if (!t.id) {
+    await addDoc(todoCol(shared), { ...data, done: false, createdAt: Date.now(), createdBy: state.user.uid });
+  } else if (!!t.shared !== shared) {
+    // In die andere Liste umziehen: dort neu anlegen, hier löschen
+    const batch = writeBatch(db);
+    batch.set(doc(todoCol(shared)), { ...data, done: false, createdAt: t.createdAt || Date.now(), createdBy: t.createdBy || state.user.uid });
+    batch.delete(todoDoc(t));
+    await batch.commit();
+    showToast(shared ? "Zu den gemeinsamen Todos verschoben" : "Zu deinen Todos verschoben");
+  } else {
+    await updateDoc(todoDoc(t), data);
+  }
 }
 
 async function deleteTodo() {
@@ -842,10 +863,11 @@ function render() {
   if (!state.members[state.user.uid]) return (app.innerHTML = nameView());
 
   const views = { heute: todayView, haushalt: haushaltView,
-    meins: () => (state.todoScope === "gemeinsam" ? sharedView() : meinsView()),
+    meins: meinsView,
     einkauf: einkaufView, verlauf: historyView, einstellungen: settingsView };
   const sheets = { task: taskSheet, todo: todoSheet, slot: slotSheet, slotEnd: slotEndSheet,
-    reset: resetSheet, profile: profileSheet, ai: aiSheet, aiDump: aiDumpSheet, check: checkSheet };
+    reset: resetSheet, profile: profileSheet, ai: aiSheet, aiDump: aiDumpSheet, check: checkSheet,
+    shopItem: shopItemSheet, shopCat: shopCatSheet, plan: planSheet };
   const sheetScroll = document.querySelector(".sheet")?.scrollTop || 0;
   app.innerHTML = headerView() + views[state.tab]() + navView() + (state.sheet ? sheets[state.sheet.type]() : "");
   // Fenster bleibt beim Neuzeichnen an derselben Stelle
@@ -1148,8 +1170,10 @@ function todayView() {
     }
   }
 
+  if (state.heuteView === "zeit") return timelineView();
   return `
     <h1>Heute</h1>
+    ${heuteSwitch()}
     ${slotCard({ compact: true })}
     ${energyCard()}
     ${hint}
@@ -1161,6 +1185,169 @@ function todayView() {
     ${todos.length
       ? `<div class="card">${todos.map((t) => todoRow(t, { showShared: true })).join("")}</div>`
       : `<div class="card empty">Für heute steht nichts an. <button class="link" data-action="tab" data-tab="meins">Zu den Todos</button></div>`}`;
+}
+
+// Umschalter oben in „Heute“
+function heuteSwitch() {
+  const zeit = state.heuteView === "zeit";
+  return `
+    <div class="segmented">
+      <button class="${!zeit ? "active" : ""}" data-action="heute-view" data-view="liste">Liste</button>
+      <button class="${zeit ? "active" : ""}" data-action="heute-view" data-view="zeit">Zeitstrahl</button>
+    </div>`;
+}
+
+// ----- Zeitstrahl -----
+
+const PX_PER_MIN = 1.8;   // Höhe auf dem Bildschirm pro Minute
+const GAP_MIN = 5;        // kleine Pause zwischen zwei Blöcken beim Vorschlagen
+const toMin = (hhmm) => { const [h, m] = String(hhmm).split(":").map(Number); return h * 60 + (m || 0); };
+const minText = (min) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(Math.round(min % 60)).padStart(2, "0")}`;
+const nowMin = () => { const d = new Date(); return d.getHours() * 60 + d.getMinutes(); };
+
+// Mein Tag: von wann bis wann (Standard 7 bis 22 Uhr, in den Optionen änderbar)
+function myDay() {
+  const d = state.members[state.user.uid]?.day || {};
+  return { start: toMin(d.start || "07:00"), end: toMin(d.end || "22:00") };
+}
+
+// Alles, was heute Zeit braucht: fällige Haushaltsaufgaben, Todos für heute, der Putzslot
+function dayItems() {
+  const items = [];
+  const slot = slotState();
+  const slotToday = dayKey(slot.at) === todayKey() && slot.status !== "done";
+  if (slotToday) {
+    const d = new Date(slot.at);
+    items.push({ key: "slot", title: "🧹 Putzslot", minutes: slot.leftMin || slot.minutes, energy: 0, kind: "slot",
+      fixed: d.getHours() * 60 + d.getMinutes() });
+  } else {
+    // Gibt es heute keinen Putzslot, kommen die fälligen Haushaltsaufgaben einzeln auf den Zeitstrahl
+    visibleTasks().filter((t) => status(freshness(t)) === "due").sort((a, b) => freshness(a) - freshness(b))
+      .forEach((t) => items.push({ key: `t:${t.id}`, id: t.id, title: t.name, sub: t.room, minutes: t.minutes || 10,
+        energy: energyOf(t), kind: "task" }));
+  }
+  [...state.todos, ...state.shared].filter(isDueToday).forEach((t) => items.push({
+    key: `${t.shared ? "s" : "o"}:${t.id}`, id: t.id, title: t.title, sub: t.shared ? "👥 gemeinsam" : t.category || "",
+    minutes: t.minutes || 15, energy: energyOf(t), kind: "todo", fixed: t.dueTime ? toMin(t.dueTime) : null }));
+  const plan = state.plan || {};
+  const skip = plan.skip || [];
+  return items.filter((i) => !skip.includes(i.key)).map((i) => ({
+    ...i, start: plan.slots?.[i.key] ?? i.fixed ?? null,
+  }));
+}
+
+async function savePlan(changes) {
+  await setDoc(doc(db, "users", state.user.uid, "plan", todayKey()), changes, { merge: true });
+}
+
+// „Tag vorschlagen“: Fälliges der Reihe nach in freie Lücken legen, bis der Akku voll verplant ist
+async function suggestDay() {
+  const items = dayItems();
+  const { start, end } = myDay();
+  const from = Math.max(start, Math.ceil(nowMin() / 15) * 15);
+  const busy = items.filter((i) => i.start != null).map((i) => [i.start, i.start + i.minutes]);
+  const me = state.user.uid;
+  const budget = energyBudget(me);
+  let energyLeft = budget == null ? Infinity : budget - spentToday(me)
+    - items.filter((i) => i.start != null && i.start + i.minutes > nowMin()).reduce((s, i) => s + i.energy, 0);
+  const slots = { ...(state.plan?.slots || {}) };
+  let placed = 0, skipped = 0;
+  for (const it of items.filter((i) => i.start == null)) {
+    if (it.energy > energyLeft) { skipped++; continue; }
+    // erste Lücke suchen, in die es passt
+    let t = from;
+    for (const [a, b] of [...busy].sort((x, y) => x[0] - y[0])) {
+      if (t + it.minutes <= a) break;
+      if (b + GAP_MIN > t) t = Math.max(t, b + GAP_MIN);
+    }
+    if (t + it.minutes > end) { skipped++; continue; }
+    slots[it.key] = t;
+    busy.push([t, t + it.minutes]);
+    energyLeft -= it.energy;
+    placed++;
+  }
+  await savePlan({ slots });
+  showToast(placed
+    ? `${placed} eingeplant${skipped ? `, ${skipped} passen heute nicht mehr rein` : ""}`
+    : "Heute passt nichts mehr rein, und das ist okay.");
+}
+
+function timelineView() {
+  const items = dayItems();
+  const { start, end } = myDay();
+  const now = nowMin();
+  const planned = items.filter((i) => i.start != null).sort((a, b) => a.start - b.start);
+  const loose = items.filter((i) => i.start == null);
+  const plannedMin = planned.filter((i) => i.start + i.minutes > now).reduce((s, i) => s + Math.min(i.minutes, i.start + i.minutes - Math.max(now, i.start)), 0);
+  const freeMin = Math.max(0, end - Math.max(now, start) - plannedMin);
+  // Jetzt dran: was gerade läuft oder als Nächstes kommt; sonst das Wichtigste ohne Uhrzeit
+  const next = planned.find((i) => i.start + i.minutes > now) || loose[0];
+
+  // Sichtbar ab einer Stunde vor jetzt (Vergangenes muss man nicht sehen)
+  const top = Math.min(Math.max(start, Math.floor((now - 60) / 60) * 60), end - 60);
+  const height = (end - top) * PX_PER_MIN;
+  const y = (min) => (min - top) * PX_PER_MIN;
+  const hours = [];
+  for (let h = Math.ceil(top / 60); h * 60 <= end; h++) hours.push(`<div class="tl-hour" style="top:${y(h * 60)}px"><span>${String(h).padStart(2, "0")}</span></div>`);
+  const blocks = planned.filter((i) => i.start + i.minutes > top && i.start < end).map((i) => `
+    <div class="tl-block ${i.kind} ${i.minutes < 25 ? "short" : ""} ${i.start + i.minutes <= now ? "past" : ""} ${next && next.key === i.key ? "next" : ""}"
+         style="top:${y(Math.max(i.start, top))}px;height:${Math.max(18, i.minutes * PX_PER_MIN - 2)}px" data-action="plan-item" data-key="${esc(i.key)}">
+      <div class="tl-title">${esc(i.title)}</div>
+      <div class="tl-meta">${minText(i.start)}–${minText(i.start + i.minutes)} · ${durationText(i.minutes)}${i.energy ? ` · 🔋 ${i.energy}` : ""}</div>
+    </div>`).join("");
+  const nowLine = now >= top && now <= end ? `<div class="tl-now" style="top:${y(now)}px"></div>` : "";
+
+  const doneBtn = (i) => i.kind === "slot"
+    ? `<button class="btn" data-action="tab" data-tab="haushalt">Zum Putzslot</button>`
+    : `<button class="btn" data-action="plan-done" data-key="${esc(i.key)}">✓ Erledigt</button>`;
+
+  return `
+    <h1>Heute</h1>
+    ${heuteSwitch()}
+    ${next ? `
+      <div class="card now-card">
+        <div class="muted">${next.start == null ? "Als Nächstes" : next.start <= now ? "Jetzt dran" : `Als Nächstes um ${minText(next.start)}`}</div>
+        <div class="now-title">${esc(next.title)}</div>
+        <div class="muted">${durationText(next.minutes)}${next.energy ? ` · 🔋 ${next.energy}` : ""}${next.sub ? ` · ${esc(next.sub)}` : ""}</div>
+        ${doneBtn(next)}
+      </div>` : `<div class="card empty">Für heute ist nichts mehr offen. Genieß es.</div>`}
+    <div class="row-between tl-sum"><span class="muted">Geplant ${durationText(plannedMin)} · frei ${durationText(freeMin)}</span>
+      ${loose.length ? `<button class="btn small ai-btn" data-action="plan-suggest">✨ Tag vorschlagen</button>` : ""}</div>
+    ${loose.length ? `
+      <h2>Noch ohne Uhrzeit <span class="muted">${loose.length}</span></h2>
+      <div class="card tl-loose">${loose.map((i) => `
+        <div class="tl-chip ${i.kind}" data-action="plan-item" data-key="${esc(i.key)}">
+          <b>${esc(i.title)}</b><span class="muted">${durationText(i.minutes)}${i.energy ? ` · 🔋 ${i.energy}` : ""}</span></div>`).join("")}
+      </div>` : ""}
+    <div class="card timeline" style="height:${height + 20}px">${hours.join("")}${blocks}${nowLine}</div>`;
+}
+
+// Antippen eines Blocks: Uhrzeit setzen, aus dem Plan nehmen, erledigen
+function planSheet() {
+  const it = dayItems().find((i) => i.key === state.sheet.key);
+  if (!it) return "";
+  const { start } = myDay();
+  const suggestion = it.start ?? Math.max(start, Math.ceil(nowMin() / 15) * 15);
+  return `
+    <div class="sheet-bg" data-action="close">
+      <form id="plan" class="sheet">
+        ${sheetTop(it.title)}
+        <p class="muted">${durationText(it.minutes)}${it.energy ? ` · 🔋 ${it.energy}` : ""}${it.sub ? ` · ${esc(it.sub)}` : ""}</p>
+        <label>Uhrzeit</label>
+        <input name="time" type="time" step="300" value="${minText(suggestion)}">
+        <button class="btn">Einplanen</button>
+        ${it.start != null ? `<button type="button" class="btn secondary" data-action="plan-unset" data-key="${esc(it.key)}">Uhrzeit entfernen</button>` : ""}
+        ${it.kind !== "slot" ? `<button type="button" class="btn energy" data-action="plan-done" data-key="${esc(it.key)}">✓ Erledigt</button>` : ""}
+        <button type="button" class="btn secondary" data-action="plan-skip" data-key="${esc(it.key)}">Heute nicht</button>
+      </form>
+    </div>`;
+}
+
+// Erledigt aus dem Zeitstrahl heraus
+function completePlanItem(key) {
+  const [kind, id] = key.split(":");
+  if (kind === "t") completeTask(id);
+  else if (kind === "o" || kind === "s") completeTodo(id);
 }
 
 // „Haushalt“: Putzslot, Umschalter Räume / Routinen, Bereiche mit Balken
@@ -1222,22 +1409,26 @@ function haushaltView() {
 }
 
 // Rubriken in fester Reihenfolge: erst die vorgeschlagenen, dann eigene alphabetisch
-function allCategories() {
-  const used = state.todos.map((t) => t.category).filter(Boolean);
+function allCategories(list = state.todos) {
+  const used = list.map((t) => t.category).filter(Boolean);
   const extra = [...new Set(used)].filter((c) => !CATEGORIES.includes(c)).sort((a, b) => a.localeCompare(b));
   return [...CATEGORIES, ...extra];
 }
 
 // „Meins“: Dumpliste oben, darunter offene Todos nach Rubrik gruppiert
+const isShared = () => state.todoScope === "gemeinsam";
+const scopeList = () => (isShared() ? state.shared : state.todos);
+
 function meinsView() {
-  const open = state.todos.filter((t) => !t.done);
+  const list = scopeList();
+  const open = list.filter((t) => !t.done);
   const byDue = (a, b) =>
     (a.dueDate || "9999").localeCompare(b.dueDate || "9999") || (a.createdAt || 0) - (b.createdAt || 0);
 
   const groups = [];
   const inbox = open.filter((t) => t.inbox || !t.category).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
   if (inbox.length) groups.push(["Unsortiert", inbox, true]);
-  for (const cat of allCategories()) {
+  for (const cat of allCategories(list)) {
     const items = open.filter((t) => !t.inbox && t.category === cat).sort(byDue);
     if (items.length) groups.push([cat, items, false]);
   }
@@ -1245,7 +1436,7 @@ function meinsView() {
   return `
     <h1>Todos</h1>
     ${scopeSwitch()}
-    <p class="muted">🔒 Nur du siehst diesen Bereich.</p>
+    <p class="muted">${isShared() ? "👥 Ihr seht und bearbeitet diese Liste beide." : "🔒 Nur du siehst diesen Bereich."}</p>
     <form id="dump" class="card">
       ${state.settings.ai ? `
       <textarea name="text" rows="6" placeholder="Was schwirrt dir im Kopf? Schreib einfach drauflos, gern wild durcheinander. Die KI macht daraus Todos.">${esc(state.dumpText)}</textarea>
@@ -1259,8 +1450,8 @@ function meinsView() {
       <div class="row-between group-head"><h2>${esc(name)} <span class="muted">${items.length}</span></h2>
         ${isInbox && state.settings.ai ? `<button class="btn small ai-btn" data-action="ai-sort" ${state.aiBusy ? "disabled" : ""}>${state.aiBusy ? "KI sortiert …" : "✨ Sortieren"}</button>` : ""}</div>
       ${isInbox ? `<p class="muted">Tippe auf einen Eintrag, um ihm eine Rubrik zu geben${state.settings.ai ? ", oder lass die KI Vorschläge machen" : ""}.</p>` : ""}
-      <div class="card ${isInbox ? "inbox" : ""}">${items.map(todoRow).join("")}</div>`).join("")
-    || `<div class="card empty">Kopf ist leer. Schön!</div>`}
+      <div class="card ${isInbox ? "inbox" : ""}">${items.map((t) => todoRow(t)).join("")}</div>`).join("")
+    || `<div class="card empty">${isShared() ? "Gerade nichts Gemeinsames offen." : "Kopf ist leer. Schön!"}</div>`}
     <button class="btn secondary" data-action="new-todo">+ Aufgabe hinzufügen</button>`;
 }
 
@@ -1275,66 +1466,99 @@ function scopeSwitch() {
     </div>`;
 }
 
-// Gemeinsame Todos: beide sehen und bearbeiten alles
-function sharedView() {
-  const open = state.shared.filter((t) => !t.done);
-  const byDue = (a, b) =>
-    (a.dueDate || "9999").localeCompare(b.dueDate || "9999") || (a.createdAt || 0) - (b.createdAt || 0);
-  const cats = [...new Set(open.map((t) => t.category).filter(Boolean))].sort((a, b) => a.localeCompare(b));
-  const groups = cats.map((c) => [c, open.filter((t) => t.category === c).sort(byDue)]);
-  const loose = open.filter((t) => !t.category).sort(byDue);
-  if (loose.length) groups.unshift(["Ohne Rubrik", loose]);
-  return `
-    <h1>Todos</h1>
-    ${scopeSwitch()}
-    <p class="muted">👥 Ihr seht und bearbeitet diese Liste beide.</p>
-    <form id="sharedAdd" class="card">
-      <textarea name="text" rows="2" placeholder="Neues gemeinsames Todo (eine Zeile = ein Todo)"></textarea>
-      <button class="btn">Hinzufügen</button>
-    </form>
-    ${groups.map(([name, items]) => `
-      <h2>${esc(name)} <span class="muted">${items.length}</span></h2>
-      <div class="card">${items.map((t) => todoRow(t)).join("")}</div>`).join("")
-    || `<div class="card empty">Gerade nichts Gemeinsames offen.</div>`}
-    <button class="btn secondary" data-action="new-todo">+ Aufgabe hinzufügen</button>`;
-}
+// ----- Einkaufsliste (gemeinsam, mit KI-Kategorien) -----
 
-// ----- Einkaufsliste (gemeinsam) -----
+const NO_CAT = "Sonstiges";
+const SHOP_KEEP_MS = 24 * 60 * 60 * 1000; // Abgehaktes wird nach 24 Stunden gelöscht
+
+// Eigene Kategorien bleiben dauerhaft (für den ganzen Haushalt)
+const ownShopCats = () => state.settings.shopCategories || [];
+// Was passiert mit Abgehaktem bei mir? "korb" (Standard) oder "stehen"
+const shopDoneMode = () => state.members[state.user.uid]?.shopDone || "korb";
+
+// Kategorien, die es gerade gibt: eigene immer, KI-Kategorien nur solange darin etwas sichtbar ist
+function shopCategories(visible) {
+  const own = ownShopCats();
+  const temp = [...new Set(visible.map((i) => i.category || NO_CAT))]
+    .filter((c) => !own.includes(c) && c !== NO_CAT).sort((a, b) => a.localeCompare(b));
+  const hasLoose = visible.some((i) => !i.category || i.category === NO_CAT);
+  return [...own, ...temp, ...(hasLoose ? [NO_CAT] : [])];
+}
 
 function einkaufView() {
   const items = [...state.shopping].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-  const open = items.filter((i) => !i.done);
-  const done = items.filter((i) => i.done);
+  const keep = shopDoneMode() === "stehen";
+  const inList = items.filter((i) => !i.done || keep);   // in den Kategorien sichtbar
+  const basket = keep ? [] : items.filter((i) => i.done);  // unten im Korb
+  const anyDone = items.some((i) => i.done);
+  const own = ownShopCats();
   const row = (i) => `
-    <div class="task shop-item ${i.done ? "in-cart" : ""}">
-      <button class="check" data-action="shop-toggle" data-id="${i.id}" aria-label="${i.done ? "Zurück auf die Liste" : "Im Korb"}">✓</button>
-      <div class="info" data-action="shop-toggle" data-id="${i.id}"><div class="name">${esc(i.name)}</div>
+    <div class="task shop-item ${i.done ? "in-cart" : ""}" data-item="${i.id}">
+      <button class="check" data-action="shop-toggle" data-id="${i.id}" aria-label="${i.done ? "Zurück auf die Liste" : "Abhaken"}">✓</button>
+      <div class="info" data-action="shop-edit" data-id="${i.id}"><div class="name">${esc(i.name)}</div>
         ${i.addedBy && i.addedBy !== state.user.uid ? `<div class="meta">von ${esc(memberName(i.addedBy))}</div>` : ""}</div>
-      <button class="link shop-del" data-action="shop-del" data-id="${i.id}" aria-label="Löschen">✕</button>
+      ${i.done ? "" : `<span class="drag-handle" data-drag="${i.id}" aria-label="Verschieben">⠿</span>`}
     </div>`;
+  const cards = shopCategories(inList).map((cat) => {
+    const list = inList.filter((i) => (i.category || NO_CAT) === cat);
+    return `
+      <div class="shop-cat" data-cat="${esc(cat)}">
+        <div class="row-between group-head"><h2>${esc(cat)} ${own.includes(cat) ? `<span class="muted own-mark">📌</span>` : ""}
+          <span class="muted">${list.filter((i) => !i.done).length || ""}</span></h2>
+          ${own.includes(cat) ? `<button class="link" data-action="shop-cat-edit" data-cat="${esc(cat)}">bearbeiten</button>` : ""}</div>
+        <div class="card">${list.map(row).join("") || `<div class="empty small-empty">Gerade leer</div>`}</div>
+      </div>`;
+  }).join("");
   return `
     <h1>Einkauf</h1>
-    <p class="muted">👥 Gemeinsame Liste, Änderungen siehst du sofort beim anderen.</p>
     <form id="shop" class="card row">
-      <input name="name" placeholder="z. B. Milch, Brot, Kaffee" autocomplete="off">
-      <button class="btn small-btn">+</button>
+      <input name="name" placeholder="z. B. Hafermilch, Äpfel, Zahnpasta" autocomplete="off" ${state.shopBusy ? "disabled" : ""}>
+      <button class="btn small-btn ${state.settings.ai ? "ai-btn" : ""}" ${state.shopBusy ? "disabled" : ""}>${state.shopBusy ? "…" : "+"}</button>
     </form>
-    ${open.length ? `<div class="card">${open.map(row).join("")}</div>` : `<div class="card empty">Nichts auf der Liste.</div>`}
-    ${done.length ? `
-      <div class="row-between group-head"><h2>Im Korb <span class="muted">${done.length}</span></h2>
-        <button class="link" data-action="shop-clear">Alle entfernen</button></div>
-      <div class="card">${done.map(row).join("")}</div>` : ""}`;
+    ${state.settings.ai ? `<p class="muted small-note">✨ Die KI sortiert neue Artikel in Kategorien. Mehrere mit Komma trennen.</p>` : ""}
+    ${cards || `<div class="card empty">Nichts auf der Liste.</div>`}
+    ${basket.length ? `
+      <div class="shop-cat">
+        <div class="row-between group-head"><h2>Im Korb <span class="muted">${basket.length}</span></h2></div>
+        <div class="card">${basket.map(row).join("")}</div>
+      </div>` : ""}
+    <div class="shop-actions">
+      <button class="btn secondary" data-action="shop-cat-new">+ Eigene Kategorie</button>
+      ${anyDone ? `<button class="btn secondary" data-action="shop-clear">Korb leeren</button>` : ""}
+    </div>
+    <p class="muted small-note">Abgehaktes wird nach 24 Stunden gelöscht. In den Optionen stellst du ein, ob es bei dir in den Korb wandert oder durchgestrichen stehen bleibt.</p>`;
 }
 
 async function addShopping(text) {
-  // Mehrere auf einmal: mit Komma oder Zeilenumbruch trennen
-  const names = text.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
-  if (!names.length) return;
+  if (!text.trim() || state.shopBusy) return;
+  let items = text.split(/[,\n]/).map((x) => x.trim()).filter(Boolean).map((name) => ({ name, category: null }));
+  if (state.settings.ai) {
+    state.shopBusy = true;
+    render();
+    try {
+      const token = await state.user.getIdToken();
+      const existing = [...new Set(state.shopping.filter((i) => !i.done).map((i) => i.category).filter(Boolean))];
+      const res = await fetch(AI_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ mode: "shop", text, own: ownShopCats(), existing }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Fehler ${res.status}`);
+      if (data.items?.length) items = data.items;
+    } catch (err) {
+      showToast(`KI ging gerade nicht, Artikel stehen unter „${NO_CAT}“`);
+    } finally {
+      state.shopBusy = false;
+    }
+  }
   const batch = writeBatch(db);
   const now = Date.now();
-  names.forEach((name, i) => batch.set(doc(collection(db, "shopping")),
-    { name, done: false, addedBy: state.user.uid, createdAt: now + i }));
+  items.forEach((i, n) => batch.set(doc(collection(db, "shopping")),
+    { name: i.name, category: i.category && i.category !== NO_CAT ? i.category : null, done: false, addedBy: state.user.uid, createdAt: now + n }));
   await batch.commit();
+  render();
+  document.querySelector("#shop input")?.focus(); // gleich das Nächste eintippen
 }
 
 async function toggleShopping(id) {
@@ -1346,6 +1570,110 @@ async function clearShopping() {
   const done = state.shopping.filter((i) => i.done);
   await inChunks(done, (b, i) => b.delete(doc(db, "shopping", i.id)));
 }
+
+// Abgehaktes, das älter als 24 Stunden ist, aufräumen (macht jedes Gerät, das die Liste sieht)
+function cleanupShopping() {
+  const old = state.shopping.filter((i) => i.done && i.doneAt && Date.now() - i.doneAt > SHOP_KEEP_MS);
+  if (old.length) inChunks(old, (b, i) => b.delete(doc(db, "shopping", i.id))).catch(console.error);
+}
+
+async function moveShopping(id, cat) {
+  await updateDoc(doc(db, "shopping", id), { category: cat === NO_CAT ? null : cat });
+}
+
+// Artikel antippen: Name ändern, Kategorie wählen, löschen
+function shopItemSheet() {
+  const i = state.shopping.find((x) => x.id === state.sheet.id);
+  if (!i) return "";
+  const keep = shopDoneMode() === "stehen";
+  const cats = shopCategories(state.shopping.filter((x) => !x.done || keep));
+  return `
+    <div class="sheet-bg" data-action="close">
+      <form id="shopItem" class="sheet">
+        ${sheetTop("Artikel")}
+        <label>Name</label><input name="name" value="${esc(i.name)}" required>
+        <label>Kategorie</label>
+        <select name="category">${cats.map((c) => `<option ${c === (i.category || NO_CAT) ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>
+        <button class="btn">Speichern</button>
+        <button type="button" class="btn danger" data-action="shop-del" data-id="${i.id}">Löschen</button>
+        <button type="button" class="btn secondary" data-action="close">Abbrechen</button>
+      </form>
+    </div>`;
+}
+
+// Eigene Kategorie anlegen, umbenennen oder löschen
+function shopCatSheet() {
+  const old = state.sheet.cat || "";
+  return `
+    <div class="sheet-bg" data-action="close">
+      <form id="shopCat" class="sheet">
+        ${sheetTop(old ? "Eigene Kategorie" : "Neue eigene Kategorie")}
+        <p class="muted">Eigene Kategorien bleiben dauerhaft, auch wenn sie leer sind. Die KI nutzt sie, wenn der Name eindeutig passt.</p>
+        <label>Name</label><input name="name" value="${esc(old)}" placeholder="z. B. Wochenmarkt" required>
+        <button class="btn">Speichern</button>
+        ${old ? `<button type="button" class="btn danger" data-action="shop-cat-del">Kategorie löschen</button>` : ""}
+        <button type="button" class="btn secondary" data-action="close">Abbrechen</button>
+      </form>
+    </div>`;
+}
+
+async function saveShopCat(form) {
+  const name = new FormData(form).get("name").trim();
+  const old = state.sheet.cat;
+  closeSheet();
+  if (!name || name === NO_CAT) return;
+  const own = ownShopCats().filter((c) => c !== old && c !== name);
+  const list = old ? ownShopCats().map((c) => (c === old ? name : c)).filter((c, i, a) => a.indexOf(c) === i) : [...own, name];
+  await setDoc(doc(db, "settings", "main"), { shopCategories: list }, { merge: true });
+  // Beim Umbenennen die Artikel mitnehmen
+  if (old && old !== name) {
+    const moved = state.shopping.filter((i) => i.category === old);
+    await inChunks(moved, (b, i) => b.update(doc(db, "shopping", i.id), { category: name }));
+  }
+}
+
+async function deleteShopCat() {
+  const cat = state.sheet.cat;
+  closeSheet();
+  // Artikel bleiben, landen dann (falls keine KI-Kategorie mehr passt) unter „Sonstiges“
+  await setDoc(doc(db, "settings", "main"), { shopCategories: ownShopCats().filter((c) => c !== cat) }, { merge: true });
+}
+
+// Ziehen und Ablegen: am Griff ⠿ anfassen, über eine andere Kategorie ziehen, loslassen
+let drag = null;
+document.addEventListener("pointerdown", (e) => {
+  const handle = e.target.closest?.("[data-drag]");
+  if (!handle) return;
+  e.preventDefault();
+  const row = handle.closest(".shop-item");
+  const ghost = row.cloneNode(true);
+  ghost.classList.add("drag-ghost");
+  ghost.style.width = `${row.offsetWidth}px`;
+  document.body.appendChild(ghost);
+  row.classList.add("dragging");
+  drag = { id: handle.dataset.drag, row, ghost, dy: e.clientY - row.getBoundingClientRect().top };
+  moveGhost(e);
+});
+function moveGhost(e) {
+  drag.ghost.style.transform = `translate(${drag.row.getBoundingClientRect().left}px, ${e.clientY - drag.dy}px)`;
+  document.querySelectorAll(".shop-cat.drop-target").forEach((el) => el.classList.remove("drop-target"));
+  drag.ghost.style.display = "none";
+  const over = document.elementFromPoint(e.clientX, e.clientY)?.closest(".shop-cat[data-cat]");
+  drag.ghost.style.display = "";
+  over?.classList.add("drop-target");
+  drag.over = over?.dataset.cat || null;
+}
+document.addEventListener("pointermove", (e) => { if (drag) { e.preventDefault(); moveGhost(e); } }, { passive: false });
+document.addEventListener("pointerup", () => {
+  if (!drag) return;
+  const { id, over, ghost, row } = drag;
+  drag = null;
+  ghost.remove();
+  row.classList.remove("dragging");
+  document.querySelectorAll(".shop-cat.drop-target").forEach((el) => el.classList.remove("drop-target"));
+  const item = state.shopping.find((i) => i.id === id);
+  if (item && over && over !== (item.category || NO_CAT)) moveShopping(id, over);
+});
 
 // ----- Stand erfassen: wie dringend ist was gerade? -----
 
@@ -1639,6 +1967,22 @@ function settingsView() {
       <div><b>✨ KI-Sortierung</b><div class="muted">Erst einschalten, wenn die Einrichtung (ANLEITUNG, Teil D) erledigt ist</div></div>
       <input type="checkbox" data-action="ai" ${state.settings.ai ? "checked" : ""}>
     </div>
+    <form id="day" class="card">
+      <label class="first">Mein Tag für den Zeitstrahl (nur für dich)</label>
+      <div class="row">
+        <div><label>von</label><input name="start" type="time" value="${minText(myDay().start)}"></div>
+        <div><label>bis</label><input name="end" type="time" value="${minText(myDay().end)}"></div>
+      </div>
+      <button class="btn secondary">Speichern</button>
+    </form>
+    <div class="card">
+      <label class="first">Einkaufsliste: abgehakte Artikel (nur für dich)</label>
+      <select data-action="shop-done">
+        <option value="korb" ${shopDoneMode() === "korb" ? "selected" : ""}>In den Korb legen</option>
+        <option value="stehen" ${shopDoneMode() === "stehen" ? "selected" : ""}>Durchgestrichen stehen lassen</option>
+      </select>
+      <p class="muted small-note">Endgültig gelöscht wird nach 24 Stunden oder mit „Korb leeren“.</p>
+    </div>
     <div class="card switch" data-action="profile" data-uid="${state.user.uid}">
       <div><b>Profil</b><div class="muted">Name, Bild, Level, stressige Phase</div></div>
       <span class="muted">öffnen ▸</span>
@@ -1810,7 +2154,8 @@ async function resetData(form) {
 
 // Unsortierte Todos an die KI-Funktion schicken (nur Titel und Rubrik-Liste)
 async function aiSort() {
-  const inbox = state.todos.filter((t) => !t.done && (t.inbox || !t.category));
+  const list = scopeList();
+  const inbox = list.filter((t) => !t.done && (t.inbox || !t.category));
   if (!inbox.length || state.aiBusy) return;
   state.aiBusy = true;
   render();
@@ -1821,12 +2166,12 @@ async function aiSort() {
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
       body: JSON.stringify({
         todos: inbox.slice(0, 30).map((t) => ({ id: t.id, title: t.title })),
-        categories: allCategories(),
+        categories: allCategories(list),
       }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `Fehler ${res.status}`);
-    state.sheet = { type: "ai", suggestions: data.suggestions || [] };
+    state.sheet = { type: "ai", suggestions: data.suggestions || [], shared: isShared() };
   } catch (err) {
     showToast(`KI-Sortierung ging nicht: ${err.message}`);
   } finally {
@@ -1838,9 +2183,9 @@ async function aiSort() {
 // Vorschläge der KI anzeigen: du entscheidest, was übernommen wird
 function aiSheet() {
   const list = state.sheet.suggestions;
-  const cats = allCategories();
+  const cats = allCategories(state.sheet.shared ? state.shared : state.todos);
   const rows = list.map((sug) => {
-    const t = state.todos.find((x) => x.id === sug.id);
+    const t = findTodo(sug.id);
     if (!t) return "";
     const options = [...new Set([...cats, sug.category])];
     return `
@@ -1873,8 +2218,9 @@ async function applyAi(form) {
   const batch = writeBatch(db);
   let n = 0;
   for (const sug of list) {
-    if (!f.get(`use-${sug.id}`) || !state.todos.find((t) => t.id === sug.id)) continue;
-    batch.update(doc(db, "users", state.user.uid, "todos", sug.id), {
+    const t = findTodo(sug.id);
+    if (!f.get(`use-${sug.id}`) || !t) continue;
+    batch.update(todoDoc(t), {
       category: f.get(`cat-${sug.id}`), inbox: false,
       minutes: Number(f.get(`min-${sug.id}`)) || null, effort: Number(f.get(`eff-${sug.id}`)) || null,
     });
@@ -1897,11 +2243,11 @@ async function aiDump(text, wish = "", previous = []) {
     const res = await fetch(AI_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ mode: "dump", text, wish, previous, categories: allCategories(), today: todayKey() }),
+      body: JSON.stringify({ mode: "dump", text, wish, previous, categories: allCategories(scopeList()), today: todayKey() }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `Fehler ${res.status}`);
-    state.sheet = { type: "aiDump", text, todos: (data.todos || []).map((t) => ({ ...t, use: true })), wish: "" };
+    state.sheet = { type: "aiDump", text, todos: (data.todos || []).map((t) => ({ ...t, use: true })), wish: "", shared: isShared() };
   } catch (err) {
     showToast(`KI ging gerade nicht: ${err.message}`);
   } finally {
@@ -1913,7 +2259,7 @@ async function aiDump(text, wish = "", previous = []) {
 // Vorschläge mit allen Feldern zum Nachbearbeiten anzeigen
 function aiDumpSheet() {
   const { todos, wish } = state.sheet;
-  const cats = allCategories();
+  const cats = allCategories(state.sheet.shared ? state.shared : state.todos);
   const rows = todos.map((t, i) => {
     const options = [...new Set([...cats, t.category].filter(Boolean))];
     return `
@@ -1967,12 +2313,13 @@ function readAiDump(form) {
 
 async function applyAiDump() {
   const list = state.sheet.todos.filter((t) => t.use && t.title);
+  const shared = state.sheet.shared;
   closeSheet();
   if (!list.length) return;
   const batch = writeBatch(db);
   const now = Date.now();
   list.forEach((t, i) => {
-    batch.set(doc(collection(db, "users", state.user.uid, "todos")), {
+    batch.set(doc(todoCol(shared)), { createdBy: state.user.uid,
       title: t.title, category: t.category || null, inbox: !t.category, done: false, createdAt: now + i,
       minutes: t.minutes || null, effort: t.effort || null, energy: null,
       dueDate: t.dueDate || null, dueTime: null, repeatDays: 0, notes: t.notes || "",
@@ -2056,6 +2403,11 @@ function todoSheet() {
       <form id="todo" class="sheet">
         ${sheetTop(t.id ? "Todo" : "Neues Todo")}
         <label>Titel</label><input name="title" value="${esc(t.title)}" required>
+        <label>Liste</label>
+        <select name="scope">
+          <option value="meine" ${t.shared ? "" : "selected"}>🔒 Meine (nur ich)</option>
+          <option value="gemeinsam" ${t.shared ? "selected" : ""}>👥 Gemeinsam (wir beide)</option>
+        </select>
         <label>Rubrik</label>
         <select name="category">
           <option value="">– noch unsortiert –</option>
@@ -2143,8 +2495,18 @@ document.addEventListener("click", (e) => {
     render();
   }
   if (a === "todo-scope") { state.todoScope = el.dataset.scope; render(); }
+  if (a === "heute-view") { state.heuteView = el.dataset.view; localStorage.setItem("heuteView", el.dataset.view); render(); }
+  if (a === "plan-suggest") suggestDay();
+  if (a === "plan-item") { state.sheet = { type: "plan", key: el.dataset.key }; render(); }
+  if (a === "plan-done") { if (state.sheet) closeSheet(); completePlanItem(el.dataset.key); }
+  if (a === "plan-unset") { closeSheet(); savePlan({ slots: { [el.dataset.key]: deleteField() } }); }
+  if (a === "plan-skip") { closeSheet(); savePlan({ skip: [...(state.plan?.skip || []), el.dataset.key] }); }
   if (a === "shop-toggle") toggleShopping(el.dataset.id);
-  if (a === "shop-del") deleteDoc(doc(db, "shopping", el.dataset.id));
+  if (a === "shop-del") { deleteDoc(doc(db, "shopping", el.dataset.id)); if (state.sheet) closeSheet(); }
+  if (a === "shop-edit") { state.sheet = { type: "shopItem", id: el.dataset.id }; render(); }
+  if (a === "shop-cat-new") { state.sheet = { type: "shopCat", cat: "" }; render(); }
+  if (a === "shop-cat-edit") { state.sheet = { type: "shopCat", cat: el.dataset.cat }; render(); }
+  if (a === "shop-cat-del") deleteShopCat();
   if (a === "shop-clear") clearShopping();
   if (a === "check-open-sheet") { state.sheet = { type: "check", areas: {}, tasks: {}, open: [] }; render(); }
   if (a === "check-area") {
@@ -2209,6 +2571,7 @@ document.addEventListener("change", (e) => {
   if (a === "strictness") setStrictness(e.target.dataset.area, e.target.value);
   if (a === "ai") setDoc(doc(db, "settings", "main"), { ai: e.target.checked }, { merge: true });
   if (a === "stress") toggleStress(e.target.checked);
+  if (a === "shop-done") setDoc(doc(db, "members", state.user.uid), { shopDone: e.target.value }, { merge: true });
   if (a === "photo") savePhoto(e.target.files[0]).catch(() => showToast("Bild konnte nicht gelesen werden"));
   if (a === "jump-day" && e.target.value) {
     // Woche mit diesem Tag anzeigen und hinscrollen
@@ -2284,15 +2647,29 @@ document.addEventListener("submit", async (e) => {
     const t = text.trim();
     if (state.settings.ai && t.length > 80 && !t.includes("\n")
         && confirm("Das wird ein einziges Todo. Lieber mit KI aufteilen?")) return aiDump(text);
-    await dumpThoughts(text);
+    await dumpThoughts(text, isShared());
     state.dumpText = "";
     form.reset();
   }
-  if (form.id === "sharedAdd") { await dumpThoughts(new FormData(form).get("text"), true); form.reset(); }
-  if (form.id === "shop") {
-    await addShopping(new FormData(form).get("name") || "");
-    form.reset();
-    form.elements.name.focus(); // gleich das Nächste eintippen
+  if (form.id === "shop") await addShopping(new FormData(form).get("name") || "");
+  if (form.id === "shopItem") {
+    const f = new FormData(form);
+    const id = state.sheet.id;
+    closeSheet();
+    const cat = f.get("category");
+    await updateDoc(doc(db, "shopping", id), { name: f.get("name").trim(), category: cat === NO_CAT ? null : cat });
+  }
+  if (form.id === "shopCat") saveShopCat(form);
+  if (form.id === "plan") {
+    const key = state.sheet.key;
+    const time = new FormData(form).get("time");
+    closeSheet();
+    if (time) savePlan({ slots: { [key]: toMin(time) } });
+  }
+  if (form.id === "day") {
+    const f = new FormData(form);
+    setDoc(doc(db, "members", state.user.uid), { day: { start: f.get("start"), end: f.get("end") } }, { merge: true });
+    showToast("Gespeichert");
   }
   if (form.id === "aiDump") {
     readAiDump(form);

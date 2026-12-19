@@ -6,6 +6,7 @@
 //    die KI macht daraus einzelne, klare Todos mit Rubrik, Dauer, Anstrengung,
 //    Notiz und ggf. Datum. Mit einem Änderungswunsch überarbeitet sie ihre Liste.
 // 2. Sortieren (ohne mode): vorhandene unsortierte Todos bekommen eine Rubrik.
+// 3. Einkaufsliste (mode: "shop"): neue Artikel kommen in passende Kategorien.
 // Gespeichert wird nichts – die App zeigt die Vorschläge nur an, du bestätigst.
 //
 // Der API-Schlüssel liegt geschützt als Firebase-Secret „ANTHROPIC_API_KEY“
@@ -128,6 +129,57 @@ async function dump(req, res, client) {
   return res.json({ todos });
 }
 
+// ----- Einkaufsliste: Artikel in Kategorien einsortieren -----
+const SHOP_SCHEMA = {
+  type: "object",
+  properties: {
+    items: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: { name: { type: "string" }, category: { type: "string" } },
+        required: ["name", "category"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["items"],
+  additionalProperties: false,
+};
+
+const SHOP_SYSTEM =
+  "Du sortierst Artikel einer Einkaufsliste in Kategorien wie im Supermarkt (z. B. Obst & Gemüse, Brot & Backwaren, " +
+  "Kühlregal, Tiefkühl, Vorrat, Getränke, Drogerie, Haushalt). Der Haushalt lebt vegan: Wurst, Käse, Frischkäse, " +
+  "Joghurt, Milch, Butter und ähnliche klassische Tierprodukte sind immer vegane Alternativen und kommen in die " +
+  "Kategorie „Vegane Alternativen“, nie in Fleisch, Wurst oder Milchprodukte. " +
+  "Nimm zuerst eine der eigenen Kategorien, aber nur, wenn ihr Name eindeutig passt. Sonst eine der vorhandenen " +
+  "Kategorien. Nur wenn keine passt, lege eine neue, kurze deutsche Kategorie an. Erfinde nie zwei Namen für dasselbe. " +
+  "Teile die Eingabe in einzelne Artikel auf (Komma, Zeilen, „und“), schreibe jeden Artikel kurz und mit großem " +
+  "Anfangsbuchstaben, Mengenangaben bleiben dabei (z. B. „2 Zitronen“).";
+
+async function shop(req, res, client) {
+  const text = String(req.body?.text || "").slice(0, 1500).trim();
+  const own = Array.isArray(req.body?.own) ? req.body.own.slice(0, 40).map((c) => clean(c, 40)) : [];
+  const existing = Array.isArray(req.body?.existing) ? req.body.existing.slice(0, 60).map((c) => clean(c, 40)) : [];
+  if (!text) return res.json({ items: [] });
+  const response = await client.messages.create({
+    model: MODEL,
+    max_tokens: 3000,
+    output_config: { effort: "low", format: { type: "json_schema", schema: SHOP_SCHEMA } },
+    system: SHOP_SYSTEM,
+    messages: [{
+      role: "user",
+      content: `Eigene Kategorien: ${own.join(", ") || "keine"}\nVorhandene Kategorien: ${existing.join(", ") || "keine"}\n\nNeue Artikel:\n${text}`,
+    }],
+  });
+  if (response.stop_reason === "refusal") return res.status(422).json({ error: "Die KI hat abgelehnt" });
+  const data = JSON.parse(response.content.find((b) => b.type === "text")?.text || "{}");
+  const items = (data.items || []).slice(0, 60)
+    .map((i) => ({ name: clean(i.name, 80), category: clean(i.category, 40) || "Sonstiges" }))
+    .filter((i) => i.name);
+  return res.json({ items });
+}
+
 export const sortTodos = onRequest(
   { region: "europe-west3", secrets: [ANTHROPIC_API_KEY], cors: true, maxInstances: 2, timeoutSeconds: 60 },
   async (req, res) => {
@@ -145,10 +197,10 @@ export const sortTodos = onRequest(
 
     const client = new Anthropic({ apiKey: ANTHROPIC_API_KEY.value() });
 
-    // Gedanken ausschütten
-    if (req.body?.mode === "dump") {
+    // Gedanken ausschütten oder Einkaufsliste
+    if (req.body?.mode === "dump" || req.body?.mode === "shop") {
       try {
-        return await dump(req, res, client);
+        return await (req.body.mode === "shop" ? shop : dump)(req, res, client);
       } catch (err) {
         console.error(err);
         return res.status(502).json({ error: "KI gerade nicht erreichbar" });

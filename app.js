@@ -979,6 +979,16 @@ function todoRow(t, opts = {}) {
 }
 
 // Energie-Karte: Morgenfrage oder Balken „34 von 75“
+// Was heute ansteht: fällige Haushaltsaufgaben und Todos für heute
+function todayLists() {
+  const due = visibleTasks()
+    .filter((t) => status(freshness(t)) === "due") // nur, was wirklich dran ist
+    .sort((a, b) => freshness(a) - freshness(b));
+  const todos = [...state.todos, ...state.shared].filter(isDueToday)
+    .sort((a, b) => (a.dueDate + (a.dueTime || "")).localeCompare(b.dueDate + (b.dueTime || "")));
+  return { due, todos, need: [...due, ...todos].reduce((s, x) => s + energyOf(x), 0) };
+}
+
 function energyCard() {
   const me = state.user.uid;
   const budget = energyBudget(me);
@@ -1004,7 +1014,7 @@ function energyCard() {
       </div>
       <div class="bar energy-bar" data-action="toggle-week"><div style="width:${pct}%"></div></div>
       <div class="row-between">
-        <span class="muted">${spent >= budget ? "Akku leer. Alles Weitere ist Bonus." : `Noch ${budget - spent} übrig`}</span>
+        <span class="muted">${spent >= budget ? "Akku leer. Alles Weitere ist Bonus." : `Noch ${budget - spent} übrig`} · Heute geplant: 🔋 ${todayLists().need}</span>
         <button class="link small" data-action="change-level">ändern</button>
       </div>
       ${partnerLine}
@@ -1165,11 +1175,7 @@ function slotTaskList(slot) {
 
 // „Heute“: alles Fällige aus dem Haushalt und meine Todos für heute, ohne Obergrenze
 function todayView() {
-  const due = visibleTasks()
-    .filter((t) => status(freshness(t)) === "due") // nur, was wirklich dran ist
-    .sort((a, b) => freshness(a) - freshness(b));
-  const todos = [...state.todos, ...state.shared].filter(isDueToday)
-    .sort((a, b) => (a.dueDate + (a.dueTime || "")).localeCompare(b.dueDate + (b.dueTime || "")));
+  const { due, todos, need } = todayLists();
 
   // Hinweis, wenn alles zusammen mehr Energie braucht, als heute übrig ist
   const me = state.user.uid;
@@ -1177,7 +1183,6 @@ function todayView() {
   let hint = "";
   if (budget != null) {
     const left = budget - spentToday(me);
-    const need = [...due, ...todos].reduce((s, x) => s + energyOf(x), 0);
     if (left > 0 && need > left) {
       hint = `<p class="hint">Alles zusammen bräuchte 🔋 ${need}, du hast noch ${left}. Such dir aus, was heute wirklich wichtig ist. Der Rest darf warten.</p>`;
     }
@@ -1314,14 +1319,19 @@ function timelineView() {
   const next = planned.find((i) => i.start + i.minutes > now) || loose[0];
 
   // Sichtbar ab einer Stunde vor jetzt (Vergangenes muss man nicht sehen)
-  const top = Math.min(Math.max(start, Math.floor((now - 60) / 60) * 60), end - 60);
+  // Mit „Früher anzeigen“ ab Tagesbeginn
+  const lateTop = Math.min(Math.max(start, Math.floor((now - 60) / 60) * 60), end - 60);
+  const top = state.tlEarly ? Math.min(start, lateTop) : lateTop;
+  const earlyBtn = lateTop > start
+    ? `<button class="link tl-early" data-action="tl-early">${state.tlEarly ? "Vergangenes ausblenden ▴" : `Früher anzeigen (ab ${minText(start)}) ▾`}</button>` : "";
   const height = (end - top) * PX_PER_MIN;
   const y = (min) => (min - top) * PX_PER_MIN;
   const hours = [];
   for (let h = Math.ceil(top / 60); h * 60 <= end; h++) hours.push(`<div class="tl-hour" style="top:${y(h * 60)}px"><span>${String(h).padStart(2, "0")}</span></div>`);
+  // Hat etwas vor dem sichtbaren Bereich angefangen, wird nur der sichtbare Rest gezeichnet
   const blocks = planned.filter((i) => i.start + i.minutes > top && i.start < end).map((i) => `
     <div class="tl-block ${i.kind} ${i.minutes < 25 ? "short" : ""} ${i.start + i.minutes <= now ? "past" : ""} ${next && next.key === i.key ? "next" : ""}"
-         style="top:${y(Math.max(i.start, top))}px;height:${Math.max(18, i.minutes * PX_PER_MIN - 2)}px" data-action="plan-item" data-key="${esc(i.key)}">
+         style="top:${y(Math.max(i.start, top))}px;height:${Math.max(18, (i.start + i.minutes - Math.max(i.start, top)) * PX_PER_MIN - 2)}px" data-action="plan-item" data-key="${esc(i.key)}">
       <div class="tl-title">${esc(i.title)}</div>
       <div class="tl-meta">${minText(i.start)}–${minText(i.start + i.minutes)} · ${durationText(i.minutes)}${i.energy ? ` · 🔋 ${i.energy}` : ""}</div>
     </div>`).join("");
@@ -1351,6 +1361,7 @@ function timelineView() {
         <div class="tl-chip ${i.kind}" data-action="plan-item" data-key="${esc(i.key)}">
           <b>${esc(i.title)}</b><span class="muted">${durationText(i.minutes)}${i.energy ? ` · 🔋 ${i.energy}` : ""}</span></div>`).join("")}
       </div>` : ""}
+    ${earlyBtn}
     <div class="card timeline" style="height:${height + 20}px">${hours.join("")}${blocks}${nowLine}</div>`;
 }
 
@@ -1795,14 +1806,20 @@ const CHECK_LEVELS = [
   ["clean", "Sauber", 0.9], ["ok", "Geht so", 0.5], ["soon", "Bald dran", 0.15], ["due", "Dringend", -0.2],
 ];
 
+// Aus dem Balken die passende Stufe ablesen (für die Anzeige „so steht es gerade“)
+function levelOf(f) {
+  return f > 0.7 ? "clean" : f > 0.3 ? "ok" : f > 0 ? "soon" : "due";
+}
+
 function checkSheet() {
   const sh = state.sheet;
   const areas = {};
   for (const t of visibleTasks()) (areas[t.room] ||= []).push(t);
   const names = Object.keys(areas).sort((a, b) =>
     (isRoutine(a) - isRoutine(b)) || (OUTSIDE.includes(a) - OUTSIDE.includes(b)) || a.localeCompare(b));
-  const chips = (attrs, current) => `<div class="check-chips">${CHECK_LEVELS.map(([k, label]) =>
-    `<button type="button" class="chip ${k} ${current === k ? "active" : ""}" ${attrs} data-level="${k}">${label}</button>`).join("")}</div>`;
+  // active = gerade neu ausgewählt; now = so steht es im Moment (gestrichelt umrandet)
+  const chips = (attrs, picked, now) => `<div class="check-chips">${CHECK_LEVELS.map(([k, label]) =>
+    `<button type="button" class="chip ${k} ${picked === k ? "active" : ""} ${!picked && now === k ? "now" : ""}" ${attrs} data-level="${k}">${label}</button>`).join("")}</div>`;
   const cards = names.map((area) => {
     const open = sh.open.includes(area);
     const level = sh.areas[area];
@@ -1810,10 +1827,10 @@ function checkSheet() {
       <div class="card check-area">
         <div class="row-between"><b>${esc(area)}</b>
           <button type="button" class="link" data-action="check-open" data-area="${esc(area)}">${open ? "Weniger ▾" : "Einzeln ▸"}</button></div>
-        ${chips(`data-action="check-area" data-area="${esc(area)}"`, level)}
+        ${chips(`data-action="check-area" data-area="${esc(area)}"`, level, levelOf(areaFill(areas[area])))}
         ${open ? areas[area].map((t) => `
           <div class="check-task"><div class="name">${esc(t.name)}</div>
-            ${chips(`data-action="check-task" data-id="${t.id}"`, sh.tasks[t.id] || level)}</div>`).join("") : ""}
+            ${chips(`data-action="check-task" data-id="${t.id}"`, sh.tasks[t.id] || level, levelOf(freshness(t)))}</div>`).join("") : ""}
       </div>`;
   }).join("");
   const n = visibleTasks().filter((t) => sh.tasks[t.id] || sh.areas[t.room]).length;
@@ -1821,7 +1838,7 @@ function checkSheet() {
     <div class="sheet-bg" data-action="close">
       <div class="sheet">
         ${sheetTop("Stand erfassen")}
-        <p class="muted">Wie sieht es gerade aus? Tippe pro Raum eine Stufe an. Unter „Einzeln“ kannst du einzelne Aufgaben anders einstellen. Was du nicht antippst, bleibt wie es ist.</p>
+        <p class="muted">Wie sieht es gerade aus? Tippe pro Raum eine Stufe an. Unter „Einzeln“ kannst du einzelne Aufgaben anders einstellen. Was du nicht antippst, bleibt wie es ist. Gestrichelt umrandet ist, wie es gerade steht.</p>
         ${cards}
         <button class="btn" data-action="check-save" ${n ? "" : "disabled"}>${n} Aufgabe${n === 1 ? "" : "n"} übernehmen</button>
         <button type="button" class="btn secondary" data-action="close">Abbrechen</button>
@@ -2625,6 +2642,7 @@ document.addEventListener("click", (e) => {
   if (a === "shop-cat-edit") { state.sheet = { type: "shopCat", cat: el.dataset.cat }; render(); }
   if (a === "shop-cat-del") deleteShopCat();
   if (a === "shop-clear") clearShopping();
+  if (a === "tl-early") { state.tlEarly = !state.tlEarly; render(); return; }
   if (a === "check-open-sheet") { state.sheet = { type: "check", areas: {}, tasks: {}, open: [] }; render(); }
   if (a === "check-area") {
     const { area, level } = el.dataset;

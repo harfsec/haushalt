@@ -1,6 +1,6 @@
 // Service Worker: speichert die App-Dateien, damit sie schnell und auch offline startet.
 // Strategie: erst aus dem Netz holen (immer aktuell), nur ohne Netz aus dem Speicher.
-const CACHE = "haushalt-v14";
+const CACHE = "haushalt-v16";
 
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));

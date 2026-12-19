@@ -370,3 +370,5 @@ nav button { font-size: 10.5px; }
 .order-item.dragging-order { background: var(--energy-soft); border-radius: 10px; }
 
 .small-note { font-size: 13px; margin: 6px 0 0; }
+.check-chips .chip.now { border: 2px dashed var(--text); font-weight: 600; }
+.tl-early { display: block; margin: 8px 0 6px; }

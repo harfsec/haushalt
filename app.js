@@ -868,10 +868,11 @@ function render() {
   const sheets = { task: taskSheet, todo: todoSheet, slot: slotSheet, slotEnd: slotEndSheet,
     reset: resetSheet, profile: profileSheet, ai: aiSheet, aiDump: aiDumpSheet, check: checkSheet,
     shopItem: shopItemSheet, shopCat: shopCatSheet, plan: planSheet };
-  const sheetScroll = document.querySelector(".sheet")?.scrollTop || 0;
+  // Das Fenster (.sheet-bg) scrollt selbst – Position merken, damit es beim Neuzeichnen nicht nach oben springt
+  const sheetScroll = document.querySelector(".sheet-bg")?.scrollTop || 0;
   app.innerHTML = headerView() + views[state.tab]() + navView() + (state.sheet ? sheets[state.sheet.type]() : "");
   // Fenster bleibt beim Neuzeichnen an derselben Stelle
-  const sheetEl = document.querySelector(".sheet");
+  const sheetEl = document.querySelector(".sheet-bg");
   if (sheetEl && sheetScroll) sheetEl.scrollTop = sheetScroll;
   // Solange ein Fenster offen ist, scrollt nur das Fenster, nicht die Liste dahinter
   document.body.classList.toggle("sheet-open", !!state.sheet);

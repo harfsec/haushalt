@@ -100,6 +100,9 @@ const state = {
   statsOffset: 0,         // 0 = aktuelle Periode, -1 = davor …
   scrollToDay: null,      // nach dem Zeichnen zu diesem Tag im Verlauf springen
   aiBusy: false,          // KI sortiert gerade
+  shared: [],             // gemeinsame Todos (beide dürfen alles)
+  shopping: [],           // gemeinsame Einkaufsliste
+  todoScope: "meine",     // Todos-Bereich: "meine" oder "gemeinsam"
   dumpText: "",           // was gerade im Gedanken-Feld steht (bleibt beim Neuzeichnen erhalten)
   sheet: null,            // offenes Fenster: { type: "task" | "todo" | "slot", data }
   lastAction: null,       // für „Rückgängig“
@@ -417,6 +420,16 @@ onAuthStateChanged(auth, (user) => {
     render();
   }, showDbError));
 
+  // Gemeinsame Todos und Einkaufsliste – beide lesen und schreiben
+  unsubscribers.push(onSnapshot(collection(db, "sharedTodos"), (snap) => {
+    state.shared = snap.docs.map((d) => ({ id: d.id, ...d.data(), shared: true }));
+    render();
+  }, showDbError));
+  unsubscribers.push(onSnapshot(collection(db, "shopping"), (snap) => {
+    state.shopping = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    render();
+  }, showDbError));
+
   unsubscribers.push(onSnapshot(
     query(collection(db, "users", user.uid, "log"), where("at", ">=", since)),
     (snap) => {
@@ -579,9 +592,14 @@ async function completeTask(taskId) {
   showToast(`${task.name} erledigt · 🍃 +${pts} · 🔋 ${energy}${xp ? ` · ⭐ +${xp}` : ""}`, "Rückgängig", undoLast);
 }
 
-// Eigenes Todo abhaken. Wiederkehrende Todos springen auf den nächsten Termin.
+// Todos liegen an zwei Orten: privat (users/<ich>/todos) oder gemeinsam (sharedTodos)
+const findTodo = (id) => state.todos.find((t) => t.id === id) || state.shared.find((t) => t.id === id);
+const todoCol = (shared) => (shared ? collection(db, "sharedTodos") : collection(db, "users", state.user.uid, "todos"));
+const todoDoc = (t) => (t.shared ? doc(db, "sharedTodos", t.id) : doc(db, "users", state.user.uid, "todos", t.id));
+
+// Todo abhaken (eigenes oder gemeinsames). Wiederkehrende Todos springen auf den nächsten Termin.
 async function completeTodo(todoId) {
-  const todo = state.todos.find((t) => t.id === todoId);
+  const todo = findTodo(todoId);
   if (!todo) return;
   const uid = state.user.uid;
   const now = Date.now();
@@ -589,14 +607,14 @@ async function completeTodo(todoId) {
   const batch = writeBatch(db);
   const logRef = doc(collection(db, "users", uid, "log"));
   const energyRef = doc(collection(db, "energyLog"));
-  const todoRef = doc(db, "users", uid, "todos", todoId);
+  const todoRef = todoDoc(todo);
   batch.set(logRef, { title: todo.title, category: todo.category || null, at: now, minutes: todo.minutes || null, energy });
   batch.set(energyRef, { by: uid, at: now, energy }); // für die gemeinsame Energie-Anzeige, ohne Titel
-  const prev = { done: !!todo.done, doneAt: todo.doneAt || null, dueDate: todo.dueDate || null };
+  const prev = { done: !!todo.done, doneAt: todo.doneAt || null, dueDate: todo.dueDate || null, doneBy: todo.doneBy || null };
   if (todo.repeatDays) {
     batch.update(todoRef, { dueDate: dayKey(now + todo.repeatDays * DAY) });
   } else {
-    batch.update(todoRef, { done: true, doneAt: now });
+    batch.update(todoRef, { done: true, doneAt: now, doneBy: uid });
   }
   const values = { energyOwn: energy, count: 1 }; // nur Zahlen, ohne Titel
   statsChange(batch, now, uid, values);
@@ -657,19 +675,20 @@ async function deleteTask() {
 }
 
 // Dumpliste: jede Zeile wird ein eigenes Todo in „Unsortiert“
-async function dumpThoughts(text) {
+async function dumpThoughts(text, shared = false) {
   const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
   if (!lines.length) return;
   const batch = writeBatch(db);
   const now = Date.now();
   lines.forEach((title, i) => {
-    batch.set(doc(collection(db, "users", state.user.uid, "todos")), {
+    batch.set(doc(todoCol(shared)), { createdBy: state.user.uid,
       title, category: null, inbox: true, done: false, createdAt: now + i,
       minutes: null, effort: null, energy: null, dueDate: null, dueTime: null, repeatDays: 0, notes: "",
     });
   });
   await batch.commit();
-  showToast(lines.length === 1 ? "Notiert" : `${lines.length} Gedanken notiert`);
+  showToast(shared ? `${lines.length === 1 ? "Ein Todo" : `${lines.length} Todos`} hinzugefügt`
+    : lines.length === 1 ? "Notiert" : `${lines.length} Gedanken notiert`);
 }
 
 async function saveTodo(form) {
@@ -689,16 +708,16 @@ async function saveTodo(form) {
   };
   if (!data.title) return alert("Bitte einen Titel angeben.");
   if (data.repeatDays && !data.dueDate) data.dueDate = todayKey(); // Wiederholung braucht einen Start
-  const id = state.sheet.data.id;
+  const t = state.sheet.data;
   closeSheet(); // sofort schließen, dann speichern
-  if (id) await updateDoc(doc(db, "users", state.user.uid, "todos", id), data);
-  else await addDoc(collection(db, "users", state.user.uid, "todos"), { ...data, done: false, createdAt: Date.now() });
+  if (t.id) await updateDoc(todoDoc(t), data);
+  else await addDoc(todoCol(t.shared), { ...data, done: false, createdAt: Date.now(), createdBy: state.user.uid });
 }
 
 async function deleteTodo() {
   const t = state.sheet.data;
   if (!confirm(`„${t.title}“ wirklich löschen?`)) return;
-  await deleteDoc(doc(db, "users", state.user.uid, "todos", t.id));
+  await deleteDoc(todoDoc(t));
   closeSheet();
 }
 
@@ -822,10 +841,16 @@ function render() {
   if (!state.user) return (app.innerHTML = loginView());
   if (!state.members[state.user.uid]) return (app.innerHTML = nameView());
 
-  const views = { heute: todayView, haushalt: haushaltView, meins: meinsView, verlauf: historyView, einstellungen: settingsView };
+  const views = { heute: todayView, haushalt: haushaltView,
+    meins: () => (state.todoScope === "gemeinsam" ? sharedView() : meinsView()),
+    einkauf: einkaufView, verlauf: historyView, einstellungen: settingsView };
   const sheets = { task: taskSheet, todo: todoSheet, slot: slotSheet, slotEnd: slotEndSheet,
-    reset: resetSheet, profile: profileSheet, ai: aiSheet, aiDump: aiDumpSheet };
+    reset: resetSheet, profile: profileSheet, ai: aiSheet, aiDump: aiDumpSheet, check: checkSheet };
+  const sheetScroll = document.querySelector(".sheet")?.scrollTop || 0;
   app.innerHTML = headerView() + views[state.tab]() + navView() + (state.sheet ? sheets[state.sheet.type]() : "");
+  // Fenster bleibt beim Neuzeichnen an derselben Stelle
+  const sheetEl = document.querySelector(".sheet");
+  if (sheetEl && sheetScroll) sheetEl.scrollTop = sheetScroll;
   // Solange ein Fenster offen ist, scrollt nur das Fenster, nicht die Liste dahinter
   document.body.classList.toggle("sheet-open", !!state.sheet);
   if (state.scrollToDay) {
@@ -900,13 +925,14 @@ function taskRow(t, { showArea = false } = {}) {
 }
 
 // Ein eigenes Todo mit Haken
-function todoRow(t) {
+function todoRow(t, opts = {}) {
   const parts = [];
   if (t.dueDate) parts.push(`<span class="${t.dueDate < todayKey() ? "overdue" : ""}">${esc(dueText(t))}</span>`);
   if (t.repeatDays) parts.push("↻");
   if (t.minutes) parts.push(`${t.minutes} min`);
   parts.push(`<span class="energy-text">🔋 ${energyOf(t)}</span>`);
   if (t.notes) parts.push("📝");
+  if (t.shared && opts.showShared) parts.unshift("👥");
   return `
     <div class="task">
       <button class="check" data-action="todo-done" data-id="${t.id}" aria-label="Erledigt">✓</button>
@@ -1107,7 +1133,7 @@ function todayView() {
   const due = visibleTasks()
     .filter((t) => status(freshness(t)) !== "fresh")
     .sort((a, b) => freshness(a) - freshness(b));
-  const todos = state.todos.filter(isDueToday)
+  const todos = [...state.todos, ...state.shared].filter(isDueToday)
     .sort((a, b) => (a.dueDate + (a.dueTime || "")).localeCompare(b.dueDate + (b.dueTime || "")));
 
   // Hinweis, wenn alles zusammen mehr Energie braucht, als heute übrig ist
@@ -1131,10 +1157,10 @@ function todayView() {
     ${due.length
       ? `<div class="card">${due.map((t) => taskRow(t, { showArea: true })).join("")}</div>`
       : `<div class="card empty">Alles im grünen Bereich.</div>`}
-    <h2>Meine Todos</h2>
+    <h2>Todos</h2>
     ${todos.length
-      ? `<div class="card">${todos.map(todoRow).join("")}</div>`
-      : `<div class="card empty">Für heute steht nichts an. <button class="link" data-action="tab" data-tab="meins">Zu „Meins“</button></div>`}`;
+      ? `<div class="card">${todos.map((t) => todoRow(t, { showShared: true })).join("")}</div>`
+      : `<div class="card empty">Für heute steht nichts an. <button class="link" data-action="tab" data-tab="meins">Zu den Todos</button></div>`}`;
 }
 
 // „Haushalt“: Putzslot, Umschalter Räume / Routinen, Bereiche mit Balken
@@ -1190,7 +1216,9 @@ function haushaltView() {
       <button class="${wantRoutines ? "active" : ""}" data-action="haushalt-view" data-view="routinen">Routinen</button>
     </div>
     ${list || `<div class="card empty">Noch nichts hier.</div>`}
-    <button class="btn secondary" data-action="new-task">+ Eigene Aufgabe</button>`;
+    <button class="btn secondary" data-action="new-task">+ Eigene Aufgabe</button>
+    <button class="btn secondary" data-action="check-open-sheet">Stand erfassen</button>
+    <p class="muted small-note">Damit stellst du für alle Räume auf einmal ein, wie dringend gerade was ist. Praktisch für den Anfang oder nach einer langen Pause.</p>`;
 }
 
 // Rubriken in fester Reihenfolge: erst die vorgeschlagenen, dann eigene alphabetisch
@@ -1215,7 +1243,8 @@ function meinsView() {
   }
 
   return `
-    <h1>Meins</h1>
+    <h1>Todos</h1>
+    ${scopeSwitch()}
     <p class="muted">🔒 Nur du siehst diesen Bereich.</p>
     <form id="dump" class="card">
       ${state.settings.ai ? `
@@ -1232,7 +1261,145 @@ function meinsView() {
       ${isInbox ? `<p class="muted">Tippe auf einen Eintrag, um ihm eine Rubrik zu geben${state.settings.ai ? ", oder lass die KI Vorschläge machen" : ""}.</p>` : ""}
       <div class="card ${isInbox ? "inbox" : ""}">${items.map(todoRow).join("")}</div>`).join("")
     || `<div class="card empty">Kopf ist leer. Schön!</div>`}
-    <button class="btn secondary" data-action="new-todo">+ Todo mit Details</button>`;
+    <button class="btn secondary" data-action="new-todo">+ Aufgabe hinzufügen</button>`;
+}
+
+// Umschalter oben in „Todos“: private oder gemeinsame Liste
+function scopeSwitch() {
+  const shared = state.todoScope === "gemeinsam";
+  const openShared = state.shared.filter((t) => !t.done).length;
+  return `
+    <div class="segmented">
+      <button class="${!shared ? "active" : ""}" data-action="todo-scope" data-scope="meine">🔒 Meine</button>
+      <button class="${shared ? "active" : ""}" data-action="todo-scope" data-scope="gemeinsam">👥 Gemeinsam${openShared ? ` (${openShared})` : ""}</button>
+    </div>`;
+}
+
+// Gemeinsame Todos: beide sehen und bearbeiten alles
+function sharedView() {
+  const open = state.shared.filter((t) => !t.done);
+  const byDue = (a, b) =>
+    (a.dueDate || "9999").localeCompare(b.dueDate || "9999") || (a.createdAt || 0) - (b.createdAt || 0);
+  const cats = [...new Set(open.map((t) => t.category).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  const groups = cats.map((c) => [c, open.filter((t) => t.category === c).sort(byDue)]);
+  const loose = open.filter((t) => !t.category).sort(byDue);
+  if (loose.length) groups.unshift(["Ohne Rubrik", loose]);
+  return `
+    <h1>Todos</h1>
+    ${scopeSwitch()}
+    <p class="muted">👥 Ihr seht und bearbeitet diese Liste beide.</p>
+    <form id="sharedAdd" class="card">
+      <textarea name="text" rows="2" placeholder="Neues gemeinsames Todo (eine Zeile = ein Todo)"></textarea>
+      <button class="btn">Hinzufügen</button>
+    </form>
+    ${groups.map(([name, items]) => `
+      <h2>${esc(name)} <span class="muted">${items.length}</span></h2>
+      <div class="card">${items.map((t) => todoRow(t)).join("")}</div>`).join("")
+    || `<div class="card empty">Gerade nichts Gemeinsames offen.</div>`}
+    <button class="btn secondary" data-action="new-todo">+ Aufgabe hinzufügen</button>`;
+}
+
+// ----- Einkaufsliste (gemeinsam) -----
+
+function einkaufView() {
+  const items = [...state.shopping].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  const open = items.filter((i) => !i.done);
+  const done = items.filter((i) => i.done);
+  const row = (i) => `
+    <div class="task shop-item ${i.done ? "in-cart" : ""}">
+      <button class="check" data-action="shop-toggle" data-id="${i.id}" aria-label="${i.done ? "Zurück auf die Liste" : "Im Korb"}">✓</button>
+      <div class="info" data-action="shop-toggle" data-id="${i.id}"><div class="name">${esc(i.name)}</div>
+        ${i.addedBy && i.addedBy !== state.user.uid ? `<div class="meta">von ${esc(memberName(i.addedBy))}</div>` : ""}</div>
+      <button class="link shop-del" data-action="shop-del" data-id="${i.id}" aria-label="Löschen">✕</button>
+    </div>`;
+  return `
+    <h1>Einkauf</h1>
+    <p class="muted">👥 Gemeinsame Liste, Änderungen siehst du sofort beim anderen.</p>
+    <form id="shop" class="card row">
+      <input name="name" placeholder="z. B. Milch, Brot, Kaffee" autocomplete="off">
+      <button class="btn small-btn">+</button>
+    </form>
+    ${open.length ? `<div class="card">${open.map(row).join("")}</div>` : `<div class="card empty">Nichts auf der Liste.</div>`}
+    ${done.length ? `
+      <div class="row-between group-head"><h2>Im Korb <span class="muted">${done.length}</span></h2>
+        <button class="link" data-action="shop-clear">Alle entfernen</button></div>
+      <div class="card">${done.map(row).join("")}</div>` : ""}`;
+}
+
+async function addShopping(text) {
+  // Mehrere auf einmal: mit Komma oder Zeilenumbruch trennen
+  const names = text.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
+  if (!names.length) return;
+  const batch = writeBatch(db);
+  const now = Date.now();
+  names.forEach((name, i) => batch.set(doc(collection(db, "shopping")),
+    { name, done: false, addedBy: state.user.uid, createdAt: now + i }));
+  await batch.commit();
+}
+
+async function toggleShopping(id) {
+  const item = state.shopping.find((i) => i.id === id);
+  if (item) await updateDoc(doc(db, "shopping", id), { done: !item.done, doneAt: item.done ? null : Date.now() });
+}
+
+async function clearShopping() {
+  const done = state.shopping.filter((i) => i.done);
+  await inChunks(done, (b, i) => b.delete(doc(db, "shopping", i.id)));
+}
+
+// ----- Stand erfassen: wie dringend ist was gerade? -----
+
+// Vier einfache Stufen; daraus wird „zuletzt erledigt“ zurückgerechnet
+const CHECK_LEVELS = [
+  ["clean", "Sauber", 0.9], ["ok", "Geht so", 0.5], ["soon", "Bald dran", 0.15], ["due", "Dringend", -0.2],
+];
+
+function checkSheet() {
+  const sh = state.sheet;
+  const areas = {};
+  for (const t of visibleTasks()) (areas[t.room] ||= []).push(t);
+  const names = Object.keys(areas).sort((a, b) =>
+    (isRoutine(a) - isRoutine(b)) || (OUTSIDE.includes(a) - OUTSIDE.includes(b)) || a.localeCompare(b));
+  const chips = (attrs, current) => `<div class="check-chips">${CHECK_LEVELS.map(([k, label]) =>
+    `<button type="button" class="chip ${k} ${current === k ? "active" : ""}" ${attrs} data-level="${k}">${label}</button>`).join("")}</div>`;
+  const cards = names.map((area) => {
+    const open = sh.open.includes(area);
+    const level = sh.areas[area];
+    return `
+      <div class="card check-area">
+        <div class="row-between"><b>${esc(area)}</b>
+          <button type="button" class="link" data-action="check-open" data-area="${esc(area)}">${open ? "Weniger ▾" : "Einzeln ▸"}</button></div>
+        ${chips(`data-action="check-area" data-area="${esc(area)}"`, level)}
+        ${open ? areas[area].map((t) => `
+          <div class="check-task"><div class="name">${esc(t.name)}</div>
+            ${chips(`data-action="check-task" data-id="${t.id}"`, sh.tasks[t.id] || level)}</div>`).join("") : ""}
+      </div>`;
+  }).join("");
+  const n = visibleTasks().filter((t) => sh.tasks[t.id] || sh.areas[t.room]).length;
+  return `
+    <div class="sheet-bg" data-action="close">
+      <div class="sheet">
+        ${sheetTop("Stand erfassen")}
+        <p class="muted">Wie sieht es gerade aus? Tippe pro Raum eine Stufe an. Unter „Einzeln“ kannst du einzelne Aufgaben anders einstellen. Was du nicht antippst, bleibt wie es ist.</p>
+        ${cards}
+        <button class="btn" data-action="check-save" ${n ? "" : "disabled"}>${n} Aufgabe${n === 1 ? "" : "n"} übernehmen</button>
+        <button type="button" class="btn secondary" data-action="close">Abbrechen</button>
+      </div>
+    </div>`;
+}
+
+async function saveCheck() {
+  const sh = state.sheet;
+  const factor = Object.fromEntries(CHECK_LEVELS.map(([k, , f]) => [k, f]));
+  const now = Date.now();
+  const list = visibleTasks().filter((t) => sh.tasks[t.id] || sh.areas[t.room]);
+  closeSheet();
+  // „zuletzt erledigt“ so setzen, dass der Balken zur gewählten Stufe passt
+  await inChunks(list, (b, t) => {
+    const f = factor[sh.tasks[t.id] || sh.areas[t.room]];
+    b.update(doc(db, "tasks", t.id), { lastDoneAt: Math.round(now - (1 - f) * intervalDays(t) * DAY), lastDoneBy: null });
+  });
+  showToast(`Stand für ${list.length} Aufgaben übernommen`);
 }
 
 // ----- Statistik -----
@@ -1599,7 +1766,7 @@ function resetSheet() {
         <p>Wenn du auf <b>Bestätigen</b> tippst, werden alle Einträge gelöscht (Verlauf, Punkte, Energie, Statistik, Putzslot dieser Woche) und alle Aufgaben auf den Standard-Aufgabenkatalog zurückgesetzt. Eigene Aufgaben und geänderte Zeiten gehen dabei verloren. Das lässt sich nicht rückgängig machen.</p>
         <label class="check-label"><input type="checkbox" name="xp" checked> Auch EP und Level von euch beiden zurücksetzen</label>
         <label class="check-label"><input type="checkbox" name="todos"> Auch meine eigenen Todos aus „Meins“ löschen</label>
-        <p class="muted">Eure Namen und Profilbilder bleiben. ${partnerUid() ? `Die privaten Todos von ${esc(memberName(partnerUid()))} bleiben, die kann nur die Person selbst löschen.` : ""}</p>
+        <p class="muted">Eure Namen, Profilbilder, die Einkaufsliste und gemeinsame Todos bleiben. ${partnerUid() ? `Die privaten Todos von ${esc(memberName(partnerUid()))} bleiben, die kann nur die Person selbst löschen.` : ""}</p>
         <button class="btn danger">Bestätigen</button>
         <button type="button" class="btn secondary" data-action="close">Abbrechen</button>
       </form>
@@ -1818,8 +1985,8 @@ async function applyAiDump() {
 }
 
 function navView() {
-  const tabs = [["heute", "☀︎", "Heute"], ["haushalt", "⌂", "Haushalt"], ["meins", "✎", "Meins"],
-    ["verlauf", "↺", "Verlauf"], ["einstellungen", "⚙︎", "Einstellungen"]];
+  const tabs = [["heute", "☀︎", "Heute"], ["haushalt", "⌂", "Haushalt"], ["meins", "✎", "Todos"],
+    ["einkauf", "🛒", "Einkauf"], ["verlauf", "↺", "Verlauf"], ["einstellungen", "⚙︎", "Optionen"]];
   return `<nav>${tabs.map(([id, icon, label]) =>
     `<button class="${state.tab === id ? "active" : ""}" data-action="tab" data-tab="${id}"><span>${icon}</span>${label}</button>`).join("")}</nav>`;
 }
@@ -1970,8 +2137,34 @@ document.addEventListener("click", (e) => {
     state.sheet = { type: "task", data: { name: "", room, minutes: 10, days: 7, robotDays: null } };
     render();
   }
-  if (a === "edit-todo") { state.sheet = { type: "todo", data: { ...state.todos.find((t) => t.id === el.dataset.id) } }; render(); }
-  if (a === "new-todo") { state.sheet = { type: "todo", data: { title: "", category: null } }; render(); }
+  if (a === "edit-todo") { state.sheet = { type: "todo", data: { ...findTodo(el.dataset.id) } }; render(); }
+  if (a === "new-todo") {
+    state.sheet = { type: "todo", data: { title: "", category: null, shared: state.todoScope === "gemeinsam" } };
+    render();
+  }
+  if (a === "todo-scope") { state.todoScope = el.dataset.scope; render(); }
+  if (a === "shop-toggle") toggleShopping(el.dataset.id);
+  if (a === "shop-del") deleteDoc(doc(db, "shopping", el.dataset.id));
+  if (a === "shop-clear") clearShopping();
+  if (a === "check-open-sheet") { state.sheet = { type: "check", areas: {}, tasks: {}, open: [] }; render(); }
+  if (a === "check-area") {
+    const { area, level } = el.dataset;
+    state.sheet.areas[area] = state.sheet.areas[area] === level ? undefined : level;
+    // Raum neu gewählt: einzelne Abweichungen in diesem Raum zurücksetzen
+    for (const t of state.tasks) if (t.room === area) delete state.sheet.tasks[t.id];
+    render();
+  }
+  if (a === "check-task") {
+    const { id, level } = el.dataset;
+    state.sheet.tasks[id] = state.sheet.tasks[id] === level ? undefined : level;
+    render();
+  }
+  if (a === "check-open") {
+    const o = state.sheet.open;
+    state.sheet.open = o.includes(el.dataset.area) ? o.filter((x) => x !== el.dataset.area) : [...o, el.dataset.area];
+    render();
+  }
+  if (a === "check-save") saveCheck();
   if (a === "slot-edit") { state.sheet = { type: "slot" }; render(); }
   if (a === "slot-start") startSlot();
   if (a === "slot-pause") pauseSlot();
@@ -2025,6 +2218,11 @@ document.addEventListener("change", (e) => {
     state.scrollToDay = e.target.value;
     render();
   }
+});
+
+// Zahlenfelder: beim Antippen alles markieren, damit man direkt eine neue Zahl tippen kann
+document.addEventListener("focusin", (e) => {
+  if (e.target.matches?.('input[type="number"]')) setTimeout(() => { try { e.target.select(); } catch {} }, 0);
 });
 
 // Energie-Vorschau sofort anpassen, wenn Dauer oder Anstrengung geändert werden
@@ -2089,6 +2287,12 @@ document.addEventListener("submit", async (e) => {
     await dumpThoughts(text);
     state.dumpText = "";
     form.reset();
+  }
+  if (form.id === "sharedAdd") { await dumpThoughts(new FormData(form).get("text"), true); form.reset(); }
+  if (form.id === "shop") {
+    await addShopping(new FormData(form).get("name") || "");
+    form.reset();
+    form.elements.name.focus(); // gleich das Nächste eintippen
   }
   if (form.id === "aiDump") {
     readAiDump(form);

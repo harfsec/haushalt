@@ -1,6 +1,6 @@
 # Haushalts-App – Einrichtung (Version 2)
 
-Version 2 kann: **Heute** (alles Fällige plus eigene Todos, Energie-Akku mit Morgenfrage und Wochenansicht), **Haushalt** (Räume und Routinen mit gewichteten Balken, Anspruch pro Raum, flexibler Putzslot mit Timer), **Meins** (private Todos mit Dumpliste, Rubriken, Terminen, Wiederholung und Notizen), **Verlauf** (Woche, Monat, Jahr mit Grafiken und Zahlen für beide), **Profil** (Bild, Level, stressige Phase), **Einstellungen** (Erscheinungsbild, Roboter, Putzslot, KI-Sortierung, Admin-Bereich mit Datenbank-Reset). Punkte 🍃 für die Fairness, Energie 🔋 für einen selbst.
+Version 2 kann: **Heute** (alles Fällige plus eigene Todos, Energie-Akku mit Morgenfrage und Wochenansicht), **Haushalt** (Räume und Routinen mit gewichteten Balken, Anspruch pro Raum, flexibler Putzslot mit Timer), **Todos** (private und gemeinsame Todos; privat: mit Dumpliste, Rubriken, Terminen, Wiederholung und Notizen), **Einkauf** (gemeinsame Einkaufsliste), **Verlauf** (Woche, Monat, Jahr mit Grafiken und Zahlen für beide), **Profil** (Bild, Level, stressige Phase), **Einstellungen** (Erscheinungsbild, Roboter, Putzslot, KI-Sortierung, Admin-Bereich mit Datenbank-Reset). Punkte 🍃 für die Fairness, Energie 🔋 für einen selbst.
 
 ## Update von Version 1 auf Version 2 (einmalig, ca. 3 min)
 
@@ -16,6 +16,10 @@ Beim ersten Öffnen von Version 2 ergänzt die App automatisch Büro, Extrazimme
 ## Update B: Regeln für die Statistik (einmalig, ca. 2 min)
 
 Update B speichert Tageszahlen in einer neuen Sammlung `stats`. Dafür die Regeln noch einmal erneuern, genau wie oben: Inhalt von `firestore.rules` einfügen, eure zwei E-Mail-Adressen eintragen, „Veröffentlichen“. Ohne diesen Schritt bleibt die Statistik leer.
+
+## Update „Einkauf und gemeinsame Todos“: Regeln (einmalig, ca. 2 min)
+
+Die Einkaufsliste und die gemeinsamen Todos liegen in zwei neuen Sammlungen (`shopping`, `sharedTodos`). Regeln wieder wie oben erneuern: Inhalt von `firestore.rules` einfügen, eure zwei E-Mail-Adressen eintragen, „Veröffentlichen“. Ohne diesen Schritt bleiben beide Listen leer.
 
 ## Teil A: Firebase einrichten (ca. 15 min, am besten am Computer)
 

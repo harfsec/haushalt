@@ -16,6 +16,8 @@ service cloud.firestore {
     match /completions/{id} { allow read, write: if istHaushalt(); }
     match /energyLog/{id}   { allow read, write: if istHaushalt(); }
     match /stats/{id}       { allow read, write: if istHaushalt(); }
+    match /sharedTodos/{id} { allow read, write: if istHaushalt(); }
+    match /shopping/{id}    { allow read, write: if istHaushalt(); }
 
     // Private Daten (eigene Todos, Dumpliste, eigener Verlauf):
     // nur die Person selbst darf lesen und schreiben, sonst niemand.

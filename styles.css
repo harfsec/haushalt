@@ -306,3 +306,23 @@ img.avatar { object-fit: cover; display: block; }
 .ai-title input[type="text"], .ai-title input:not([type]) { flex: 1; font-weight: 600; }
 .ai-title input[type="checkbox"] { flex: none; width: 22px; height: 22px; }
 .ai-row .row input[type="number"] { flex: 0 0 64px; }
+
+/* Einkaufsliste */
+.shop-item.in-cart .name { text-decoration: line-through; color: var(--muted); }
+.shop-item.in-cart .check { background: var(--fresh); color: #fff; border-color: var(--fresh); }
+.shop-del { flex: none; color: var(--muted); font-size: 16px; padding: 8px; }
+#shop.row > .small-btn { flex: 0 0 56px; margin: 0; font-size: 22px; padding: 0; }
+#shop.row > input { margin: 0; }
+
+/* Stand erfassen */
+.check-area { padding-bottom: 12px; }
+.check-chips { display: flex; gap: 6px; margin-top: 8px; }
+.check-chips .chip { flex: 1; padding: 8px 2px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--field); color: var(--text); font-size: 13px; }
+.check-chips .chip.active.clean { background: var(--fresh); border-color: var(--fresh); color: #fff; }
+.check-chips .chip.active.ok { background: var(--accent); border-color: var(--accent); color: #fff; }
+.check-chips .chip.active.soon { background: var(--soon); border-color: var(--soon); color: #fff; }
+.check-chips .chip.active.due { background: var(--due); border-color: var(--due); color: #fff; }
+.check-task { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.check-task .name { font-size: 14px; }
+nav button { font-size: 10.5px; }

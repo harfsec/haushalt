@@ -74,10 +74,13 @@ const REPEATS = [[0, "nicht wiederholen"], [1, "täglich"], [7, "wöchentlich"],
 const WEEKDAYS = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"];
 const DEFAULT_SLOT = { weekday: 5, time: "10:00", minutes: 120 }; // Samstag 10 Uhr, 2 Stunden
 
-// EP und Level (nur zum Spaß): EP gibt es nur für Haushaltsaufgaben,
+// EP und Level (nur zum Spaß): EP gibt es für Haushaltsaufgaben (und weniger für Todos),
 // pro Aufgabe nur einmal pro Intervall und höchstens 300 EP am Tag.
 const XP_PER_POINT = 10;
 const XP_DAILY_CAP = 300;
+// EP für Todos (eigene und gemeinsame): halb so viel wie Haushalt, eigenes Tageslimit
+const XP_PER_POINT_TODO = 5;
+const XP_TODO_DAILY_CAP = 100;
 
 // Adresse der KI-Funktion bei Firebase (siehe functions/index.js)
 const AI_URL = `https://europe-west3-${firebaseConfig.projectId}.cloudfunctions.net/sortTodos`;
@@ -590,8 +593,15 @@ function statsChange(batch, at, uid, values, sign = 1) {
 function xpFor(task, uid) {
   const sinceLast = Date.now() - (task.lastDoneAt || 0);
   if (task.lastDoneBy && sinceLast < intervalDays(task) * DAY * 0.5) return 0;
-  const today = state.stats[todayKey()]?.[uid]?.xp || 0;
+  const s = state.stats[todayKey()]?.[uid] || {};
+  const today = (s.xp || 0) - (s.xpTodo || 0); // Todo-EP zählen nicht ins Haushalts-Limit
   return Math.max(0, Math.min(points(task.minutes) * XP_PER_POINT, XP_DAILY_CAP - today));
+}
+
+// EP für ein Todo: 5 je Punkt (1 + 1 je angefangene 10 min), höchstens 100 EP am Tag aus Todos
+function todoXpFor(todo, uid) {
+  const today = state.stats[todayKey()]?.[uid]?.xpTodo || 0;
+  return Math.max(0, Math.min(points(todo.minutes || 15) * XP_PER_POINT_TODO, XP_TODO_DAILY_CAP - today));
 }
 
 async function completeTask(taskId) {
@@ -651,15 +661,17 @@ async function completeTodo(todoId) {
   const prev = { done: !!todo.done, doneAt: todo.doneAt || null, dueDate: todo.dueDate || null, doneBy: todo.doneBy || null,
     lastDoneAt: todo.lastDoneAt || null, lastDoneTime: todo.lastDoneTime || null, doneRef: todo.doneRef || null };
   // doneRef: damit man es später in den Details wieder zurückholen kann (inkl. Energie)
-  const doneRef = { log: logRef.id, energyLog: energyRef.id, by: uid, at: now, energy, prevDue: todo.dueDate || null };
+  const xp = todoXpFor(todo, uid);
+  const doneRef = { log: logRef.id, energyLog: energyRef.id, by: uid, at: now, energy, xp, prevDue: todo.dueDate || null };
   if (todo.repeatDays) {
     // lastDoneAt/lastDoneTime: damit es heute noch unter „Erledigt“ und blass im Zeitstrahl steht
     batch.update(todoRef, { dueDate: dayKey(now + todo.repeatDays * DAY), lastDoneAt: now, lastDoneTime: todo.dueTime || null, doneRef });
   } else {
     batch.update(todoRef, { done: true, doneAt: now, doneBy: uid, doneRef });
   }
-  const values = { energyOwn: energy, count: 1 }; // nur Zahlen, ohne Titel
+  const values = { energyOwn: energy, count: 1, xp, xpTodo: xp }; // nur Zahlen, ohne Titel
   statsChange(batch, now, uid, values);
+  if (xp) batch.set(doc(db, "members", uid), { xp: increment(xp) }, { merge: true });
   await batch.commit();
   state.lastAction = async () => {
     const b = writeBatch(db);
@@ -667,9 +679,10 @@ async function completeTodo(todoId) {
     b.delete(energyRef);
     b.update(todoRef, prev);
     statsChange(b, now, uid, values, -1);
+    if (xp) b.set(doc(db, "members", uid), { xp: increment(-xp) }, { merge: true });
     await b.commit();
   };
-  showToast(`${todo.title} erledigt · 🔋 ${energy}`, "Rückgängig", undoLast);
+  showToast(`${todo.title} erledigt · 🔋 ${energy}${xp ? ` · ⭐ +${xp}` : ""}`, "Rückgängig", undoLast);
 }
 
 // „Doch nicht erledigt“: Todo zurückholen. Wer es abgehakt hat, bekommt auch Energie und Statistik zurück.
@@ -682,7 +695,8 @@ async function reopenTodo(todoId) {
   if (r && r.by === uid) {
     batch.delete(doc(db, "users", uid, "log", r.log));
     batch.delete(doc(db, "energyLog", r.energyLog));
-    statsChange(batch, r.at, uid, { energyOwn: r.energy, count: 1 }, -1);
+    statsChange(batch, r.at, uid, { energyOwn: r.energy, count: 1, xp: r.xp || 0, xpTodo: r.xp || 0 }, -1);
+    if (r.xp) batch.set(doc(db, "members", uid), { xp: increment(-r.xp) }, { merge: true });
   }
   if (todo.repeatDays) {
     batch.update(todoDoc(todo), { dueDate: r?.prevDue || todayKey(), lastDoneAt: null, lastDoneTime: null, doneRef: null });
@@ -1052,18 +1066,27 @@ function todoRow(t, opts = {}) {
 }
 
 // Energie-Karte: Morgenfrage oder Balken „34 von 75“
+// Aufgaben, die für den Putzslot dieser Woche ausgewählt sind, solange er nicht vorbei ist.
+// Die stehen nur in der Putzslot-Karte, nicht zusätzlich unter Haushalt oder Anstehend.
+function slotOwnedIds() {
+  const slot = slotState();
+  return slot.status === "done" ? [] : slot.selected;
+}
+
 // Haushaltsaufgaben, die ich mir für heute geholt habe (und heute noch nicht erledigt sind)
 function pulledTasks() {
   const ids = state.plan?.pull || [];
   const today = startOfDay(Date.now());
-  return visibleTasks().filter((t) => ids.includes(t.id) && !((t.lastDoneAt || 0) >= today && t.lastDoneBy))
+  const owned = slotOwnedIds();
+  return visibleTasks().filter((t) => ids.includes(t.id) && !owned.includes(t.id) && !((t.lastDoneAt || 0) >= today && t.lastDoneBy))
     .sort((a, b) => freshness(a) - freshness(b));
 }
 
 // „Anstehend“: fällige Haushaltsaufgaben, die noch nicht im Tag sind, und Todos ohne Datum
 function pendingLists() {
   const ids = state.plan?.pull || [];
-  const tasks = visibleTasks().filter((t) => status(freshness(t)) === "due" && !ids.includes(t.id))
+  const owned = slotOwnedIds();
+  const tasks = visibleTasks().filter((t) => status(freshness(t)) === "due" && !ids.includes(t.id) && !owned.includes(t.id))
     .sort((a, b) => freshness(a) - freshness(b));
   const todos = [...state.todos, ...state.shared].filter((t) => !t.done && !t.dueDate)
     .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
@@ -1183,7 +1206,8 @@ function slotCard({ compact = false } = {}) {
   // Zugeklappt: ganze Kachel tippbar. Aufgeklappt: nur der Kopf (damit Tipps in der Liste nichts zuklappen)
   const cardAction = open ? "" : `data-action="slot-toggle"`;
   const headAction = open ? `data-action="slot-toggle"` : "";
-  const more = `<span class="muted small">${open ? "▾" : "▸ Aufgaben planen"}</span>`;
+  const picked = slotSelectedOpen(slot).length;
+  const more = `<span class="muted small">${open ? "▾" : picked ? `▸ ${picked} Aufgabe${picked === 1 ? "" : "n"} geplant` : "▸ Aufgaben planen"}</span>`;
 
   if (compact) {
     return `
@@ -2442,7 +2466,7 @@ function profileSheet() {
             <input name="name" value="${esc(memberName(uid))}" maxlength="20">
             <button class="btn secondary">Name speichern</button>
           </form>
-          <p class="muted">EP gibt es nur für Haushaltsaufgaben: pro Aufgabe einmal pro halbem Intervall, höchstens ${XP_DAILY_CAP} EP am Tag.</p>` : ""}
+          <p class="muted">EP gibt es für Haushaltsaufgaben (pro Aufgabe einmal pro halbem Intervall, höchstens ${XP_DAILY_CAP} EP am Tag) und für Todos (halb so viel, höchstens ${XP_TODO_DAILY_CAP} EP am Tag).</p>` : ""}
       </div>
     </div>`;
 }

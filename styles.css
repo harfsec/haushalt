@@ -383,3 +383,7 @@ nav button { font-size: 10.5px; }
 .day-nav h1 { flex: 1; text-align: center; margin: 0; }
 .day-nav .link { font-size: 28px; padding: 0 12px; line-height: 1; }
 .day-nav .link:disabled { opacity: .25; }
+.pending-row { align-items: center; }
+.pending-row .btn.small { white-space: nowrap; }
+.pending-list .ai-btn { margin-bottom: 8px; }
+.pending-list .small-note { margin: 10px 0 2px; }

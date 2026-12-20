@@ -346,7 +346,11 @@ function slotState() {
   const timeUp = running && leftMin === 0;
   const status = timeUp ? "done" : cur.status;
   const sessions = (cur.sessions || 0) + (timeUp ? 1 : 0);
-  return { ...plan, ...cur, selected: cur.selected || [], status, leftMin, usedNow: used, sessions };
+  // Wer ist diese Woche dabei? (Standard: alle). Aufgabenzeit = Restzeit × Personen
+  const all = Object.keys(state.members);
+  const people = (cur.people || all).filter((u) => all.includes(u));
+  const n = Math.max(1, people.length);
+  return { ...plan, ...cur, selected: cur.selected || [], status, leftMin, usedNow: used, sessions, people, capMin: leftMin * n };
 }
 
 // Wie viele Tage hat die Woche noch (heute mitgezählt, bis Sonntag)?
@@ -913,6 +917,20 @@ async function saveSlot(form) {
   for (const k of Object.keys(overrides)) if (k < weekKey) delete overrides[k];
   closeSheet();
   await updateDoc(doc(db, "settings", "main"), { slot, slotOverrides: overrides });
+  // Wer ist dabei? Fällt jemand weg, fliegt bei „Selbst wählen“ Überzähliges raus (zurück nach „Anstehend“)
+  if (Object.keys(state.members).length > 1) {
+    const people = f.getAll("people");
+    const cur = slotState();
+    const list = people.length ? people : Object.keys(state.members);
+    const cap = Math.max(0, Math.ceil(slot.minutes - (cur.usedNow || 0))) * list.length;
+    let selected = cur.selected;
+    if (state.settings.slotMode === "manual") {
+      let used = 0;
+      selected = byUrgency().filter((t) => cur.selected.includes(t.id))
+        .filter((t) => (used + t.minutes <= cap ? ((used += t.minutes), true) : false)).map((t) => t.id);
+    }
+    await saveSlotWeek({ people: list, selected });
+  }
 }
 
 // Putzslot-Stand dieser Woche speichern (gilt für beide)
@@ -921,7 +939,7 @@ async function saveSlotWeek(changes) {
   const next = {
     weekKey: cur.weekKey, usedMin: cur.usedMin || 0, status: cur.status,
     selected: cur.selected, firstStartedAt: cur.firstStartedAt || null, startedAt: cur.startedAt || null,
-    sessions: cur.sessions || 0,
+    sessions: cur.sessions || 0, people: cur.people || null,
     ...changes,
   };
   await updateDoc(doc(db, "settings", "main"), { slotWeek: next });
@@ -1083,7 +1101,7 @@ function headerView() {
 
 // Eine Haushaltsaufgabe mit Haken
 // showArea: Raum oder Routine dazuschreiben (überall, wo Aufgaben gemischt stehen)
-function taskRow(t, { showArea = false } = {}) {
+function taskRow(t, { showArea = false, who = null } = {}) {
   const st = status(freshness(t));
   const last = t.lastDoneBy ? `${esc(memberName(t.lastDoneBy))}, ${agoText(t.lastDoneAt)}` : "noch nicht abgehakt";
   return `
@@ -1092,6 +1110,7 @@ function taskRow(t, { showArea = false } = {}) {
       <div class="info" data-action="edit-task" data-id="${t.id}">
         <div class="name">${esc(t.name)}${showArea ? ` <span class="area">· ${esc(t.room)}</span>` : ""}</div>
         <div class="meta"><span class="dot ${st}"></span>${t.minutes} min · <span class="energy-text">🔋 ${energyOf(t)}</span> · ${STATUS_TEXT[st]} · ${last}</div>
+        ${who ? `<div class="meta who">👤 ${who === state.user.uid ? "Ich" : esc(memberName(who))}</div>` : ""}
       </div>
     </div>`;
 }
@@ -1122,7 +1141,7 @@ function slotOwnedIds() {
   const slot = slotState();
   if (slot.status === "done") return [];
   // „Automatisch“: die Aufgaben, die der Slot gerade vorschlägt; „Selbst wählen“: die ausgewählten
-  if (state.settings.slotMode !== "manual") return slotSuggestions(slot.leftMin).map((t) => t.id);
+  if (state.settings.slotMode !== "manual") return slotSuggestions(slot.capMin).map((t) => t.id);
   return slot.selected;
 }
 
@@ -1259,7 +1278,7 @@ function slotCard({ compact = false } = {}) {
   // Zugeklappt: ganze Kachel tippbar. Aufgeklappt: nur der Kopf (damit Tipps in der Liste nichts zuklappen)
   const cardAction = open ? "" : `data-action="slot-toggle"`;
   const headAction = open ? `data-action="slot-toggle"` : "";
-  const picked = state.settings.slotMode === "manual" ? slotSelectedOpen(slot).length : slotSuggestions(slot.leftMin).length;
+  const picked = state.settings.slotMode === "manual" ? slotSelectedOpen(slot).length : slotSuggestions(slot.capMin).length;
   const more = `<span class="muted small">${open ? "▾" : picked ? `▸ ${picked} Aufgabe${picked === 1 ? "" : "n"} geplant` : "▸ Aufgaben planen"}</span>`;
 
   if (compact) {
@@ -1307,6 +1326,27 @@ function slotEndSheet() {
 }
 
 // Aufgabenliste im Putzslot: Modus „Automatisch“ oder „Selbst wählen“
+// Wer ist dabei und wie viel Aufgabenzeit ergibt das?
+function peopleLine(slot) {
+  if (Object.keys(state.members).length < 2) return "";
+  const names = slot.people.map((u) => (u === state.user.uid ? "Ich" : memberName(u))).join(" + ");
+  return `<div class="row-between people-line"><span class="muted">👥 ${esc(names)} · ${durationText(slot.capMin)} Aufgabenzeit</span>
+    <button class="link small" data-action="slot-edit">ändern</button></div>`;
+}
+
+// Aufgaben fair verteilen: die längsten zuerst, jeweils an die Person mit am wenigsten Minuten
+function assignPeople(tasks, people) {
+  if (!people || people.length < 2) return {};
+  const load = Object.fromEntries(people.map((u) => [u, 0]));
+  const who = {};
+  for (const t of [...tasks].sort((a, b) => b.minutes - a.minutes)) {
+    const u = people.reduce((best, x) => (load[x] < load[best] ? x : best), people[0]);
+    who[t.id] = u;
+    load[u] += t.minutes;
+  }
+  return who;
+}
+
 function slotTaskList(slot) {
   const manual = state.settings.slotMode === "manual";
   const modes = `
@@ -1316,10 +1356,11 @@ function slotTaskList(slot) {
     </div>`;
 
   if (!manual) {
-    const tasks = slotSuggestions(slot.leftMin);
-    return modes + (tasks.length
+    const tasks = slotSuggestions(slot.capMin);
+    const who = assignPeople(tasks, slot.people);
+    return modes + peopleLine(slot) + (tasks.length
       ? `<div class="muted">Die dringendsten Aufgaben, die in die restliche Zeit passen:</div>
-         <div class="room-tasks">${tasks.map((t) => taskRow(t, { showArea: true })).join("")}</div>`
+         <div class="room-tasks">${tasks.map((t) => taskRow(t, { showArea: true, who: who[t.id] })).join("")}</div>`
       : `<div class="muted">Nichts Fälliges mehr, das in die Zeit passt. Stark!</div>`);
   }
 
@@ -1336,17 +1377,18 @@ function slotTaskList(slot) {
           <div class="meta"><span class="dot ${st}"></span>${t.minutes} min · ${STATUS_TEXT[st]}</div></div>
         </div>`;
     }).join("");
-    return modes + `
-      <div class="row-between sticky-sum"><span class="${sum > slot.leftMin ? "overdue" : "muted"}">Ausgewählt: ${durationText(sum)} von ${durationText(slot.leftMin)}</span>
+    return modes + peopleLine(slot) + `
+      <div class="row-between sticky-sum"><span class="${sum > slot.capMin ? "overdue" : "muted"}">Ausgewählt: ${durationText(sum)} von ${durationText(slot.capMin)}</span>
         <button class="btn small" data-action="slot-edit-picks">Fertig</button></div>
       <div class="muted">Oben stehen die dringendsten. Tippe an, was du machen willst.</div>
       <div class="room-tasks">${rows}</div>`;
   }
   const open = slotSelectedOpen(slot);
-  return modes + `
+  const who = assignPeople(open, slot.people);
+  return modes + peopleLine(slot) + `
     <div class="row-between"><span class="muted">${open.length ? `${open.length} ausgewählt` : "Noch nichts ausgewählt"}</span>
       <button class="link" data-action="slot-edit-picks">Auswahl bearbeiten</button></div>
-    ${open.length ? `<div class="room-tasks">${open.map((t) => taskRow(t, { showArea: true })).join("")}</div>` : ""}`;
+    ${open.length ? `<div class="room-tasks">${open.map((t) => taskRow(t, { showArea: true, who: who[t.id] })).join("")}</div>` : ""}`;
 }
 
 // „Heute“: alles Fällige aus dem Haushalt und meine Todos für heute, ohne Obergrenze
@@ -2920,6 +2962,11 @@ function slotSheet() {
     <div class="sheet-bg" data-action="close">
       <form id="slot" class="sheet">
         ${sheetTop("Putzslot")}
+        ${Object.keys(state.members).length > 1 ? `
+          <label>Wer ist diese Woche dabei?</label>
+          <div class="chips">${[state.user.uid, ...Object.keys(state.members).filter((u) => u !== state.user.uid)].map((u) => `
+            <label class="chip check-chip"><input type="checkbox" name="people" value="${u}" ${slotState().people.includes(u) ? "checked" : ""}> ${u === state.user.uid ? "Ich" : esc(memberName(u))}</label>`).join("")}</div>
+          <p class="muted small-note">Die Aufgabenzeit ist die Slot-Dauer mal Anzahl der Leute.</p>` : ""}
         <label>Nur diese Woche (leer = Standardtermin)</label>
         <input name="thisWeek" type="datetime-local" value="${current.moved ? local(current.at) : ""}">
         <h2>Standardtermin jede Woche</h2>

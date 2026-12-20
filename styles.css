@@ -387,3 +387,7 @@ nav button { font-size: 10.5px; }
 .pending-row .btn.small { white-space: nowrap; }
 .pending-list .ai-btn { margin-bottom: 8px; }
 .pending-list .small-note { margin: 10px 0 2px; }
+.check-chip { display: inline-flex; align-items: center; gap: 6px; }
+.check-chip input { width: auto; margin: 0; }
+.people-line { margin: 8px 0; }
+.meta.who { color: var(--accent); }

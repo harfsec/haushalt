@@ -1070,7 +1070,10 @@ function todoRow(t, opts = {}) {
 // Die stehen nur in der Putzslot-Karte, nicht zusätzlich unter Haushalt oder Anstehend.
 function slotOwnedIds() {
   const slot = slotState();
-  return slot.status === "done" ? [] : slot.selected;
+  if (slot.status === "done") return [];
+  // „Automatisch“: die Aufgaben, die der Slot gerade vorschlägt; „Selbst wählen“: die ausgewählten
+  if (state.settings.slotMode !== "manual") return slotSuggestions(slot.leftMin).map((t) => t.id);
+  return slot.selected;
 }
 
 // Haushaltsaufgaben, die ich mir für heute geholt habe (und heute noch nicht erledigt sind)
@@ -1206,7 +1209,7 @@ function slotCard({ compact = false } = {}) {
   // Zugeklappt: ganze Kachel tippbar. Aufgeklappt: nur der Kopf (damit Tipps in der Liste nichts zuklappen)
   const cardAction = open ? "" : `data-action="slot-toggle"`;
   const headAction = open ? `data-action="slot-toggle"` : "";
-  const picked = slotSelectedOpen(slot).length;
+  const picked = state.settings.slotMode === "manual" ? slotSelectedOpen(slot).length : slotSuggestions(slot.leftMin).length;
   const more = `<span class="muted small">${open ? "▾" : picked ? `▸ ${picked} Aufgabe${picked === 1 ? "" : "n"} geplant` : "▸ Aufgaben planen"}</span>`;
 
   if (compact) {

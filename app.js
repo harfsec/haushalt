@@ -1052,11 +1052,37 @@ function todoRow(t, opts = {}) {
 }
 
 // Energie-Karte: Morgenfrage oder Balken „34 von 75“
-// Was heute ansteht: fällige Haushaltsaufgaben und Todos für heute
-function todayLists() {
-  const due = visibleTasks()
-    .filter((t) => status(freshness(t)) === "due") // nur, was wirklich dran ist
+// Haushaltsaufgaben, die ich mir für heute geholt habe (und heute noch nicht erledigt sind)
+function pulledTasks() {
+  const ids = state.plan?.pull || [];
+  const today = startOfDay(Date.now());
+  return visibleTasks().filter((t) => ids.includes(t.id) && !((t.lastDoneAt || 0) >= today && t.lastDoneBy))
     .sort((a, b) => freshness(a) - freshness(b));
+}
+
+// „Anstehend“: fällige Haushaltsaufgaben, die noch nicht im Tag sind, und Todos ohne Datum
+function pendingLists() {
+  const ids = state.plan?.pull || [];
+  const tasks = visibleTasks().filter((t) => status(freshness(t)) === "due" && !ids.includes(t.id))
+    .sort((a, b) => freshness(a) - freshness(b));
+  const todos = [...state.todos, ...state.shared].filter((t) => !t.done && !t.dueDate)
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  return { tasks, todos };
+}
+
+// In den heutigen Tag holen: Haushaltsaufgabe in den Tagesplan, Todo bekommt das heutige Datum
+async function pullIntoToday(key) {
+  const [kind, id] = key.split(":");
+  if (kind === "t") await savePlan({ pull: [...new Set([...(state.plan?.pull || []), id])] });
+  else {
+    const todo = findTodo(id);
+    if (todo) await updateDoc(todoDoc(todo), { dueDate: todayKey() });
+  }
+}
+
+// Was heute eingeplant ist: geholte Haushaltsaufgaben und Todos für heute
+function todayLists() {
+  const due = pulledTasks();
   const todos = [...state.todos, ...state.shared].filter(isDueToday)
     .sort((a, b) => (a.dueDate + (a.dueTime || "")).localeCompare(b.dueDate + (b.dueTime || "")));
   return { due, todos, need: [...due, ...todos].reduce((s, x) => s + energyOf(x), 0) };
@@ -1268,16 +1294,33 @@ function todayView() {
     ${slotCard({ compact: true })}
     ${energyCard()}
     ${hint}
-    <h2>Haushalt</h2>
-    ${due.length
-      ? `<div class="card">${due.map((t) => taskRow(t, { showArea: true })).join("")}</div>`
-      : `<div class="card empty">Alles im grünen Bereich.</div>`}
+    ${!due.length && !todos.length ? `<div class="card empty">Noch nichts eingeplant. Hol dir unten etwas aus „Anstehend“ oder lass dir den Tag vorschlagen.</div>` : ""}
+    ${due.length ? `<h2>Haushalt</h2><div class="card">${due.map((t) => taskRow(t, { showArea: true })).join("")}</div>` : ""}
     ${alongCard()}
-    <h2>Todos</h2>
-    ${todos.length
-      ? `<div class="card">${todos.map((t) => todoRow(t, { showShared: true })).join("")}</div>`
-      : `<div class="card empty">Für heute steht nichts an. <button class="link" data-action="tab" data-tab="meins">Zu den Todos</button></div>`}
+    ${todos.length ? `<h2>Todos</h2><div class="card">${todos.map((t) => todoRow(t, { showShared: true })).join("")}</div>` : ""}
+    ${pendingSection()}
     ${doneSection()}`;
+}
+
+// Unten in „Heute“: „Anstehend (n)“ zum Aufklappen, mit „＋ Heute“ pro Eintrag
+function pendingSection() {
+  const { tasks, todos } = pendingLists();
+  const n = tasks.length + todos.length;
+  if (!n) return "";
+  const row = (key, title, meta, edit) => `
+    <div class="task pending-row">
+      <div class="info" ${edit}><div class="name">${esc(title)}</div><div class="meta">${meta}</div></div>
+      <button class="btn small secondary" data-action="pull" data-key="${esc(key)}">＋ Heute</button>
+    </div>`;
+  return `
+    <button class="link done-toggle" data-action="toggle-pending">Anstehend (${n}) ${state.showPending ? "▾" : "▸"}</button>
+    ${state.showPending ? `<div class="card pending-list">
+      ${tasks.length ? `<button class="btn small ai-btn" data-action="plan-suggest">✨ Tag vorschlagen</button>` : ""}
+      ${tasks.length ? `<div class="muted small-note">Haushalt · fällig</div>` : ""}
+      ${tasks.map((t) => row(`t:${t.id}`, t.name, `${esc(t.room)} · ${t.minutes} min · 🔋 ${energyOf(t)}`, `data-action="edit-task" data-id="${t.id}"`)).join("")}
+      ${todos.length ? `<div class="muted small-note">Todos ohne Datum</div>` : ""}
+      ${todos.map((t) => row(`${t.shared ? "s" : "o"}:${t.id}`, t.title, `${t.shared ? "👥 · " : ""}${t.category ? esc(t.category) + " · " : ""}🔋 ${energyOf(t)}`, `data-action="edit-todo" data-id="${t.id}"`)).join("")}
+    </div>` : ""}`;
 }
 
 // Unten in „Heute“: was in den letzten 24 Stunden erledigt wurde, zum Aufklappen
@@ -1337,6 +1380,9 @@ function myDay() {
   return { start: toMin(d.start || "07:00"), end: toMin(d.end || "22:00") };
 }
 
+const taskItem = (t) => ({ key: `t:${t.id}`, id: t.id, title: t.name, sub: t.room, minutes: t.minutes || 10,
+  energy: energyOf(t), kind: "task" });
+
 // Alles, was heute Zeit braucht: fällige Haushaltsaufgaben, Todos für heute, der Putzslot
 function dayItems() {
   const items = [];
@@ -1346,12 +1392,9 @@ function dayItems() {
     const d = new Date(slot.at);
     items.push({ key: "slot", title: "🧹 Putzslot", minutes: slot.leftMin || slot.minutes, energy: 0, kind: "slot",
       fixed: d.getHours() * 60 + d.getMinutes() });
-  } else {
-    // Gibt es heute keinen Putzslot, kommen die fälligen Haushaltsaufgaben einzeln auf den Zeitstrahl
-    visibleTasks().filter((t) => status(freshness(t)) === "due").sort((a, b) => freshness(a) - freshness(b))
-      .forEach((t) => items.push({ key: `t:${t.id}`, id: t.id, title: t.name, sub: t.room, minutes: t.minutes || 10,
-        energy: energyOf(t), kind: "task" }));
   }
+  // Haushaltsaufgaben, die ich mir für heute geholt habe
+  pulledTasks().forEach((t) => items.push(taskItem(t)));
   [...state.todos, ...state.shared].filter(isDueToday).forEach((t) => items.push({
     key: `${t.shared ? "s" : "o"}:${t.id}`, id: t.id, title: t.title, sub: t.shared ? "👥 gemeinsam" : t.category || "",
     minutes: t.minutes || 15, energy: energyOf(t), kind: "todo", fixed: t.dueTime ? toMin(t.dueTime) : null }));
@@ -1368,7 +1411,9 @@ async function savePlan(changes) {
 
 // „Tag vorschlagen“: Fälliges der Reihe nach in freie Lücken legen, bis der Akku voll verplant ist
 async function suggestDay() {
-  const items = dayItems();
+  // Erst was schon im Tag ist, dann Fälliges aus „Anstehend“ (dringendstes zuerst)
+  const items = [...dayItems(), ...pendingLists().tasks.map((t) => ({ ...taskItem(t), pending: true }))];
+  const pull = [...(state.plan?.pull || [])];
   const { start, end } = myDay();
   const from = Math.max(start, Math.ceil(nowMin() / 15) * 15);
   const busy = items.filter((i) => i.start != null).map((i) => [i.start, i.start + i.minutes]);
@@ -1388,11 +1433,12 @@ async function suggestDay() {
     }
     if (t + it.minutes > end) { skipped++; continue; }
     slots[it.key] = t;
+    if (it.pending) pull.push(it.id);
     busy.push([t, t + it.minutes]);
     energyLeft -= it.energy;
     placed++;
   }
-  await savePlan({ slots });
+  await savePlan({ slots, pull });
   showToast(placed
     ? `${placed} eingeplant${skipped ? `, ${skipped} passen heute nicht mehr rein` : ""}`
     : "Heute passt nichts mehr rein, und das ist okay.");
@@ -1525,7 +1571,7 @@ function timelineView() {
         ${doneBtn(next)}
       </div>` : `<div class="card empty">Für heute ist nichts mehr offen. Genieß es.</div>`}
     <div class="row-between tl-sum"><span class="muted">Geplant ${durationText(plannedMin)} · frei ${durationText(freeMin)}</span>
-      ${loose.length ? `<button class="btn small ai-btn" data-action="plan-suggest">✨ Tag vorschlagen</button>` : ""}</div>
+      ${loose.length || pendingLists().tasks.length ? `<button class="btn small ai-btn" data-action="plan-suggest">✨ Tag vorschlagen</button>` : ""}</div>
     ${planned.filter((i) => i.start + i.minutes > now).length > 1
       ? `<button class="btn secondary" data-action="plan-order">⠿ Reihenfolge ändern</button>` : ""}
     ${loose.length ? `
@@ -2855,7 +2901,13 @@ document.addEventListener("click", (e) => {
   if (a === "plan-item") { state.sheet = { type: "plan", key: el.dataset.key }; render(); }
   if (a === "plan-done") { if (state.sheet) closeSheet(); completePlanItem(el.dataset.key); }
   if (a === "plan-unset") { closeSheet(); savePlan({ slots: { [el.dataset.key]: deleteField() } }); }
-  if (a === "plan-skip") { closeSheet(); savePlan({ skip: [...(state.plan?.skip || []), el.dataset.key] }); }
+  if (a === "plan-skip") {
+    closeSheet();
+    const key = el.dataset.key;
+    // Haushaltsaufgabe: zurück nach „Anstehend“; sonst nur für heute ausblenden
+    if (key.startsWith("t:")) savePlan({ pull: (state.plan?.pull || []).filter((id) => `t:${id}` !== key), slots: { [key]: deleteField() } });
+    else savePlan({ skip: [...(state.plan?.skip || []), key] });
+  }
   if (a === "shop-toggle") toggleShopping(el.dataset.id);
   if (a === "shop-del") { deleteDoc(doc(db, "shopping", el.dataset.id)); if (state.sheet) closeSheet(); }
   if (a === "shop-edit") { state.sheet = { type: "shopItem", id: el.dataset.id }; render(); }
@@ -2913,6 +2965,8 @@ document.addEventListener("click", (e) => {
     state.openAreas.has(r) ? state.openAreas.delete(r) : state.openAreas.add(r);
     render();
   }
+  if (a === "toggle-pending") { state.showPending = !state.showPending; render(); return; }
+  if (a === "pull") { pullIntoToday(el.dataset.key); return; }
   if (a === "toggle-done") { state.showDone = !state.showDone; render(); return; }
   if (a === "toggle-week") { state.showWeek = !state.showWeek; render(); }
   if (a === "level") setEnergyLevel(Number(el.dataset.value));

@@ -646,58 +646,104 @@ const todoCol = (shared) => (shared ? collection(db, "sharedTodos") : collection
 const todoDoc = (t) => (t.shared ? doc(db, "sharedTodos", t.id) : doc(db, "users", state.user.uid, "todos", t.id));
 
 // Todo abhaken (eigenes oder gemeinsames). Wiederkehrende Todos springen auf den nächsten Termin.
-async function completeTodo(todoId) {
+// who: wer war dabei (bei gemeinsamen Todos). Die Energie wird aufgeteilt (aufgerundet),
+// jede beteiligte Person bekommt ihren Anteil abgezogen und eigene EP (im eigenen Tageslimit).
+async function completeTodo(todoId, who = null) {
   const todo = findTodo(todoId);
   if (!todo) return;
   const uid = state.user.uid;
   const now = Date.now();
   const energy = energyOf(todo);
+  const people = who && who.length ? who : [uid];
+  const share = Math.ceil(energy / people.length);
   const batch = writeBatch(db);
-  const logRef = doc(collection(db, "users", uid, "log"));
-  const energyRef = doc(collection(db, "energyLog"));
   const todoRef = todoDoc(todo);
-  batch.set(logRef, { title: todo.title, category: todo.category || null, at: now, minutes: todo.minutes || null, energy });
-  batch.set(energyRef, { by: uid, at: now, energy }); // für die gemeinsame Energie-Anzeige, ohne Titel
+  // Eigener Verlauf (privat): nur, wenn ich selbst dabei war
+  const logRef = people.includes(uid) ? doc(collection(db, "users", uid, "log")) : null;
+  if (logRef) batch.set(logRef, { title: todo.title, category: todo.category || null, at: now, minutes: todo.minutes || null, energy: share });
+  const parts = people.map((p) => {
+    const ref = doc(collection(db, "energyLog"));
+    batch.set(ref, { by: p, at: now, energy: share }); // für die gemeinsame Energie-Anzeige, ohne Titel
+    const xp = todoXpFor(todo, p);
+    statsChange(batch, now, p, { energyOwn: share, count: 1, xp, xpTodo: xp });
+    if (xp) batch.set(doc(db, "members", p), { xp: increment(xp) }, { merge: true });
+    return { uid: p, energyLog: ref.id, energy: share, xp };
+  });
   const prev = { done: !!todo.done, doneAt: todo.doneAt || null, dueDate: todo.dueDate || null, doneBy: todo.doneBy || null,
     lastDoneAt: todo.lastDoneAt || null, lastDoneTime: todo.lastDoneTime || null, doneRef: todo.doneRef || null };
-  // doneRef: damit man es später in den Details wieder zurückholen kann (inkl. Energie)
-  const xp = todoXpFor(todo, uid);
-  const doneRef = { log: logRef.id, energyLog: energyRef.id, by: uid, at: now, energy, xp, prevDue: todo.dueDate || null };
+  // doneRef: damit man es später in den Details wieder zurückholen kann (inkl. Energie und EP)
+  const doneRef = { log: logRef?.id || null, by: uid, at: now, energy, prevDue: todo.dueDate || null, parts };
   if (todo.repeatDays) {
     // lastDoneAt/lastDoneTime: damit es heute noch unter „Erledigt“ und blass im Zeitstrahl steht
     batch.update(todoRef, { dueDate: dayKey(now + todo.repeatDays * DAY), lastDoneAt: now, lastDoneTime: todo.dueTime || null, doneRef });
   } else {
     batch.update(todoRef, { done: true, doneAt: now, doneBy: uid, doneRef });
   }
-  const values = { energyOwn: energy, count: 1, xp, xpTodo: xp }; // nur Zahlen, ohne Titel
-  statsChange(batch, now, uid, values);
-  if (xp) batch.set(doc(db, "members", uid), { xp: increment(xp) }, { merge: true });
   await batch.commit();
   state.lastAction = async () => {
     const b = writeBatch(db);
-    b.delete(logRef);
-    b.delete(energyRef);
+    reverseDone(b, doneRef);
     b.update(todoRef, prev);
-    statsChange(b, now, uid, values, -1);
-    if (xp) b.set(doc(db, "members", uid), { xp: increment(-xp) }, { merge: true });
     await b.commit();
   };
-  showToast(`${todo.title} erledigt · 🔋 ${energy}${xp ? ` · ⭐ +${xp}` : ""}`, "Rückgängig", undoLast);
+  const mine = parts.find((x) => x.uid === uid);
+  const shareText = people.length > 1 ? ` · je 🔋 ${share}` : ` · 🔋 ${share}`;
+  showToast(`${todo.title} erledigt${shareText}${mine?.xp ? ` · ⭐ +${mine.xp}` : ""}`, "Rückgängig", undoLast);
 }
 
-// „Doch nicht erledigt“: Todo zurückholen. Wer es abgehakt hat, bekommt auch Energie und Statistik zurück.
+// Energie, Verlauf, Statistik und EP eines erledigten Todos wieder herausnehmen
+function reverseDone(batch, r) {
+  const uid = state.user.uid;
+  if (r.log && r.by === uid) batch.delete(doc(db, "users", uid, "log", r.log));
+  const parts = r.parts || [{ uid: r.by, energyLog: r.energyLog, energy: r.energy, xp: r.xp || 0 }]; // ältere Einträge
+  for (const p of parts) {
+    if (p.energyLog) batch.delete(doc(db, "energyLog", p.energyLog));
+    statsChange(batch, r.at, p.uid, { energyOwn: p.energy, count: 1, xp: p.xp || 0, xpTodo: p.xp || 0 }, -1);
+    if (p.xp) batch.set(doc(db, "members", p.uid), { xp: increment(-p.xp) }, { merge: true });
+  }
+}
+
+// Gemeinsames Todo abhaken: erst fragen, wer dabei war (alle sind vorausgewählt)
+function startCompleteTodo(id) {
+  const todo = findTodo(id);
+  if (todo?.shared && Object.keys(state.members).length > 1) {
+    state.sheet = { type: "who", id, who: Object.keys(state.members) };
+    render();
+    return true;
+  }
+  completeTodo(id);
+  return false;
+}
+
+function whoSheet() {
+  const sh = state.sheet;
+  const todo = findTodo(sh.id);
+  if (!todo) return "";
+  const energy = energyOf(todo);
+  const n = sh.who.length;
+  const uids = [state.user.uid, ...Object.keys(state.members).filter((u) => u !== state.user.uid)];
+  return `
+    <div class="sheet-bg" data-action="close">
+      <div class="sheet">
+        ${sheetTop("Wer war dabei?")}
+        <p class="muted">${esc(todo.title)} · 🔋 ${energy}. Die Energie wird auf alle aufgeteilt, die mitgemacht haben.</p>
+        <div class="chips">${uids.map((u) => `
+          <button type="button" class="chip ${sh.who.includes(u) ? "active" : ""}" data-action="who-toggle" data-uid="${u}">${u === state.user.uid ? "Ich" : esc(memberName(u))}</button>`).join("")}</div>
+        <p class="muted">${n ? `Je 🔋 ${Math.ceil(energy / n)}` : "Tippe an, wer mitgemacht hat."}</p>
+        <button class="btn" data-action="who-done" ${n ? "" : "disabled"}>✓ Erledigt</button>
+        <button type="button" class="btn secondary" data-action="close">Abbrechen</button>
+      </div>
+    </div>`;
+}
+
+// „Doch nicht erledigt“: Todo zurückholen. Energie, Statistik und EP werden wieder herausgenommen.
 async function reopenTodo(todoId) {
   const todo = findTodo(todoId);
   if (!todo) return;
   const uid = state.user.uid;
   const r = todo.doneRef;
   const batch = writeBatch(db);
-  if (r && r.by === uid) {
-    batch.delete(doc(db, "users", uid, "log", r.log));
-    batch.delete(doc(db, "energyLog", r.energyLog));
-    statsChange(batch, r.at, uid, { energyOwn: r.energy, count: 1, xp: r.xp || 0, xpTodo: r.xp || 0 }, -1);
-    if (r.xp) batch.set(doc(db, "members", uid), { xp: increment(-r.xp) }, { merge: true });
-  }
+  if (r && r.by === uid) reverseDone(batch, r);
   if (todo.repeatDays) {
     batch.update(todoDoc(todo), { dueDate: r?.prevDue || todayKey(), lastDoneAt: null, lastDoneTime: null, doneRef: null });
   } else {
@@ -823,10 +869,14 @@ async function saveTodo(form) {
     const newEnergy = energyOf({ ...t, ...data });
     if (r && r.by === uid && newEnergy !== r.energy) {
       const b = writeBatch(db);
-      b.update(todoDoc(t), { ...data, doneRef: { ...r, energy: newEnergy } });
-      b.update(doc(db, "energyLog", r.energyLog), { energy: newEnergy });
-      b.update(doc(db, "users", uid, "log", r.log), { energy: newEnergy });
-      statsChange(b, r.at, uid, { energyOwn: newEnergy - r.energy });
+      const parts = r.parts || [{ uid: r.by, energyLog: r.energyLog, energy: r.energy, xp: r.xp || 0 }];
+      const share = Math.ceil(newEnergy / parts.length);
+      for (const p of parts) {
+        b.update(doc(db, "energyLog", p.energyLog), { energy: share });
+        statsChange(b, r.at, p.uid, { energyOwn: share - p.energy });
+      }
+      if (r.log) b.update(doc(db, "users", uid, "log", r.log), { energy: share });
+      b.update(todoDoc(t), { ...data, doneRef: { ...r, energy: newEnergy, parts: parts.map((p) => ({ ...p, energy: share })) } });
       await b.commit();
     } else {
       await updateDoc(todoDoc(t), data);
@@ -966,7 +1016,7 @@ function render() {
     einkauf: einkaufView, verlauf: historyView, einstellungen: settingsView };
   const sheets = { task: taskSheet, todo: todoSheet, slot: slotSheet, slotEnd: slotEndSheet,
     reset: resetSheet, profile: profileSheet, ai: aiSheet, aiDump: aiDumpSheet, check: checkSheet,
-    shopItem: shopItemSheet, shopCat: shopCatSheet, plan: planSheet, order: orderSheet };
+    shopItem: shopItemSheet, shopCat: shopCatSheet, plan: planSheet, order: orderSheet, who: whoSheet };
   // Das Fenster (.sheet-bg) scrollt selbst – Position merken, damit es beim Neuzeichnen nicht nach oben springt
   const sheetScroll = document.querySelector(".sheet-bg")?.scrollTop || 0;
   app.innerHTML = headerView() + views[state.tab]() + navView() + (state.sheet ? sheets[state.sheet.type]() : "");
@@ -1742,7 +1792,7 @@ document.addEventListener("pointerup", () => {
 function completePlanItem(key) {
   const [kind, id] = key.split(":");
   if (kind === "t") completeTask(id);
-  else if (kind === "o" || kind === "s") completeTodo(id);
+  else if (kind === "o" || kind === "s") startCompleteTodo(id);
 }
 
 // „Haushalt“: Putzslot, Umschalter Räume / Routinen, Bereiche mit Balken
@@ -2904,10 +2954,21 @@ document.addEventListener("click", (e) => {
     el.classList.add("pop");
     el.closest(".task")?.classList.add("leaving");
     const id = el.dataset.id;
+    if (a === "todo-done" && findTodo(id)?.shared && Object.keys(state.members).length > 1) {
+      el.disabled = false; el.classList.remove("pop"); el.closest(".task")?.classList.remove("leaving");
+      startCompleteTodo(id);
+      return;
+    }
     setTimeout(() => (a === "done" ? completeTask(id) : completeTodo(id)), 450);
   }
+  if (a === "who-toggle") {
+    const u = el.dataset.uid, w = state.sheet.who;
+    state.sheet.who = w.includes(u) ? w.filter((x) => x !== u) : [...w, u];
+    render(); return;
+  }
+  if (a === "who-done") { const { id, who } = state.sheet; closeSheet(); completeTodo(id, who); return; }
   if (a === "todo-reopen") { closeSheet(); reopenTodo(el.dataset.id); }
-  if (a === "todo-done-sheet") { completeTodo(el.dataset.id); closeSheet(); }
+  if (a === "todo-done-sheet") { closeSheet(); startCompleteTodo(el.dataset.id); }
   if (a === "edit-task") { state.sheet = { type: "task", data: { ...state.tasks.find((t) => t.id === el.dataset.id) } }; render(); }
   if (a === "new-task") {
     const room = el.dataset.area || (state.haushaltView === "routinen" ? routines()[0] : "Küche");

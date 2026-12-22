@@ -114,6 +114,7 @@ const state = {
   aiBusy: false,          // KI sortiert gerade
   shared: [],             // gemeinsame Todos (beide dürfen alles)
   shopping: [],           // gemeinsame Einkaufsliste
+  shopDrafts: {},         // angefangener Text in der leeren Zeile, je Kategorie
   shopBusy: false,        // KI sortiert gerade Einkaufsartikel
   plan: null,             // mein Tagesplan für heute (Uhrzeiten auf dem Zeitstrahl)
   heuteView: localStorage.getItem("heuteView") || "liste",
@@ -1019,7 +1020,8 @@ function render() {
     shopItem: shopItemSheet, shopCat: shopCatSheet, plan: planSheet, order: orderSheet, who: whoSheet };
   // Das Fenster (.sheet-bg) scrollt selbst – Position merken, damit es beim Neuzeichnen nicht nach oben springt
   const sheetScroll = document.querySelector(".sheet-bg")?.scrollTop || 0;
-  app.innerHTML = headerView() + views[state.tab]() + navView() + (state.sheet ? sheets[state.sheet.type]() : "");
+  const html = headerView() + views[state.tab]() + navView() + (state.sheet ? sheets[state.sheet.type]() : "");
+  if (!renderAroundTyping(app, html)) app.innerHTML = html;
   // Fenster bleibt beim Neuzeichnen an derselben Stelle
   const sheetEl = document.querySelector(".sheet-bg");
   if (sheetEl && sheetScroll) sheetEl.scrollTop = sheetScroll;
@@ -1029,6 +1031,29 @@ function render() {
     document.getElementById(`day-${state.scrollToDay}`)?.scrollIntoView({ block: "start" });
     state.scrollToDay = null;
   }
+}
+
+// Wird gerade in der leeren Zeile einer Einkaufs-Kategorie getippt, bleibt genau dieses Feld stehen und
+// nur alles drumherum wird neu gezeichnet. Sonst würde die iPhone-Tastatur nach jedem Artikel zuklappen.
+function renderAroundTyping(app, html) {
+  let old = document.activeElement?.closest?.(".shop-add");
+  if (!old) return false;
+  const page = document.createElement("div");
+  page.innerHTML = html;
+  let fresh = [...page.querySelectorAll(".shop-add")].find((f) => f.dataset.cat === old.dataset.cat);
+  if (!fresh) return false;
+  // Von der Zeile nach außen: auf jeder Ebene die Nachbarn davor und danach austauschen
+  while (old !== app) {
+    while (old.previousSibling) old.previousSibling.remove();
+    while (old.nextSibling) old.nextSibling.remove();
+    const all = [...fresh.parentNode.childNodes];
+    const at = all.indexOf(fresh);
+    old.before(...all.slice(0, at));
+    old.after(...all.slice(at + 1));
+    old = old.parentNode;
+    fresh = fresh.parentNode;
+  }
+  return true;
 }
 
 function loginView() {
@@ -1923,11 +1948,13 @@ const ownShopCats = () => state.settings.shopCategories || [];
 const shopDoneMode = () => state.members[state.user.uid]?.shopDone || "korb";
 
 // Kategorien, die es gerade gibt: eigene immer, KI-Kategorien nur solange darin etwas sichtbar ist
+// (oder in ihrer leeren Zeile noch angefangener Text steht)
 function shopCategories(visible) {
   const own = ownShopCats();
-  const temp = [...new Set(visible.map((i) => i.category || NO_CAT))]
+  const drafts = Object.keys(state.shopDrafts).filter((c) => state.shopDrafts[c].trim());
+  const temp = [...new Set([...visible.map((i) => i.category || NO_CAT), ...drafts])]
     .filter((c) => !own.includes(c) && c !== NO_CAT).sort((a, b) => a.localeCompare(b));
-  const hasLoose = visible.some((i) => !i.category || i.category === NO_CAT);
+  const hasLoose = visible.some((i) => !i.category || i.category === NO_CAT) || drafts.includes(NO_CAT);
   return [...own, ...temp, ...(hasLoose ? [NO_CAT] : [])];
 }
 
@@ -1945,6 +1972,13 @@ function einkaufView() {
         ${i.addedBy && i.addedBy !== state.user.uid ? `<div class="meta">von ${esc(memberName(i.addedBy))}</div>` : ""}</div>
       ${i.done ? "" : `<span class="drag-handle" data-drag="${i.id}" aria-label="Verschieben">⠿</span>`}
     </div>`;
+  // Leere Zeile am Ende jeder Kategorie: Name eintippen, Enter, fertig (ohne KI)
+  const addRow = (cat) => `
+    <form class="task shop-add" data-cat="${esc(cat)}">
+      <span class="check" aria-hidden="true"></span>
+      <input name="name" value="${esc(state.shopDrafts[cat] || "")}" placeholder="Neuer Artikel" aria-label="Neuer Artikel in ${esc(cat)}" autocomplete="off" enterkeyhint="done">
+      <button class="btn small-btn" aria-label="Hinzufügen">+</button>
+    </form>`;
   const cards = shopCategories(inList).map((cat) => {
     const list = inList.filter((i) => (i.category || NO_CAT) === cat);
     return `
@@ -1952,7 +1986,7 @@ function einkaufView() {
         <div class="row-between group-head"><h2>${esc(cat)} ${own.includes(cat) ? `<span class="muted own-mark">📌</span>` : ""}
           <span class="muted">${list.filter((i) => !i.done).length || ""}</span></h2>
           ${own.includes(cat) ? `<button class="link" data-action="shop-cat-edit" data-cat="${esc(cat)}">bearbeiten</button>` : ""}</div>
-        <div class="card">${list.map(row).join("") || `<div class="empty small-empty">Gerade leer</div>`}</div>
+        <div class="card">${list.map(row).join("")}${addRow(cat)}</div>
       </div>`;
   }).join("");
   return `
@@ -1975,9 +2009,12 @@ function einkaufView() {
     <p class="muted small-note">Abgehaktes wird nach 24 Stunden gelöscht. In den Optionen stellst du ein, ob es bei dir in den Korb wandert oder durchgestrichen stehen bleibt.</p>`;
 }
 
+// „Milch, Eier“ → einzelne Artikel
+const splitItems = (text) => text.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
+
 async function addShopping(text) {
   if (!text.trim() || state.shopBusy) return;
-  let items = text.split(/[,\n]/).map((x) => x.trim()).filter(Boolean).map((name) => ({ name, category: null }));
+  let items = splitItems(text).map((name) => ({ name, category: null }));
   if (state.settings.ai) {
     state.shopBusy = true;
     render();
@@ -1998,13 +2035,31 @@ async function addShopping(text) {
       state.shopBusy = false;
     }
   }
+  await saveShopItems(items);
+  render();
+  document.querySelector("#shop input")?.focus(); // gleich das Nächste eintippen
+}
+
+// Artikel in die Datenbank schreiben
+function saveShopItems(items) {
   const batch = writeBatch(db);
   const now = Date.now();
   items.forEach((i, n) => batch.set(doc(collection(db, "shopping")),
     { name: i.name, category: i.category && i.category !== NO_CAT ? i.category : null, done: false, addedBy: state.user.uid, createdAt: now + n }));
-  await batch.commit();
-  render();
-  document.querySelector("#shop input")?.focus(); // gleich das Nächste eintippen
+  return batch.commit();
+}
+
+// Leere Zeile einer Kategorie: Artikel direkt dort anlegen, ohne KI. Auch hier trennt ein Komma mehrere.
+function addToShopCat(form) {
+  const category = form.dataset.cat;
+  const input = form.elements.name;
+  const items = splitItems(input.value).map((name) => ({ name, category }));
+  if (!items.length) return;
+  // Feld sofort leeren und nicht auf den Server warten, damit es auch bei schlechtem Netz im Laden klappt
+  input.value = "";
+  delete state.shopDrafts[category];
+  input.focus(); // gleich das Nächste eintippen
+  saveShopItems(items).catch((err) => { console.error(err); showToast("Speichern hat nicht geklappt"); });
 }
 
 async function toggleShopping(id) {
@@ -3092,6 +3147,7 @@ document.addEventListener("focusin", (e) => {
 document.addEventListener("input", (e) => {
   const form = e.target.form;
   if (form?.id === "dump") state.dumpText = e.target.value;
+  if (form?.matches(".shop-add")) state.shopDrafts[form.dataset.cat] = e.target.value;
   if (form?.id === "aiDump") {
     readAiDump(form);
     // Zähler auf dem Knopf und ausgegraute Zeilen sofort anpassen
@@ -3157,6 +3213,7 @@ document.addEventListener("submit", async (e) => {
     form.reset();
   }
   if (form.id === "shop") await addShopping(new FormData(form).get("name") || "");
+  if (form.matches(".shop-add")) addToShopCat(form);
   if (form.id === "shopItem") {
     const f = new FormData(form);
     const id = state.sheet.id;
